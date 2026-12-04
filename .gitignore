@@ -1,0 +1,50 @@
+# Build output
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+*.log
+
+# Local runtime data (never commit)
+/config.json
+/data/
+/workspace/
+/skills/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Node
+node_modules/
+web/dist/
+
+# Environment / local secrets
+.env
+.env.*
+*.pem
+*.key
+
+# Editors / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Docs are local-only and never tracked
+/docs/
+
+# Reference checkouts
+/references/
+
+# Session ledger and scratch payloads
+/.cairn/
+/.tmp/
+/.gotmp/
+/scratch/
+
+# Embedded UI build output (scripts/build.sh fills it)
+/internal/server/dist/*
+!/internal/server/dist/.gitkeep
+
+# Local agent handoff notes
+/AGENTS.md
