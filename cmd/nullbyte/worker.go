@@ -69,7 +69,7 @@ func runTimelineWorker(args []string) {
 	if task.Workspace != "" {
 		cfg.Workspace = task.Workspace
 	}
-	if err := os.MkdirAll(cfg.Workspace, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.Workspace, 0o700); err != nil {
 		log.Fatalf("timeline-worker: workspace: %v", err)
 	}
 
@@ -138,11 +138,21 @@ func runTimelineWorker(args []string) {
 		*maxIterations = 0
 	}
 	log.Printf("timeline-worker: max iterations=%d (0 = unlimited)", *maxIterations)
+	// The raw session archive is opt-in per run. The child never learns the
+	// authoritative archive path: it streams records over its inherited stdout
+	// pipe and the parent writes the hash-chained file.
+	var archive agent.Archive
+	var sidecar *timeline.SidecarArchive
+	if task.ArchiveToStdout {
+		sidecar = timeline.NewSidecarArchive(os.Stdout)
+		archive = sidecar
+	}
 	worker := &timeline.AgentWorker{
 		Store: st, TimelineStore: tstore, Config: cfg, Provider: provider, Model: model,
 		Gate: policy.New(st, cfg), MaxIterations: *maxIterations, Sink: sink,
 		ToolEvents: toolEvents,
 		Context:    server.WorkerPrompt(st, run),
+		Archive:    archive,
 		Tools: func(store.Run, string) *tool.Registry {
 			return server.WorkerTools(cfg, mcpMgr)
 		},
@@ -158,6 +168,13 @@ func runTimelineWorker(args []string) {
 	}
 	if err != nil {
 		log.Fatalf("timeline-worker: %v", err)
+	}
+	if sidecar != nil {
+		// A failed sidecar write means the parent did not receive the complete
+		// transcript. Fail the assignment instead of writing a success result.
+		if closeErr := sidecar.Close(); closeErr != nil {
+			log.Fatalf("timeline-worker: session archive: %v", closeErr)
+		}
 	}
 	data, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
@@ -192,8 +209,8 @@ func workerProvider(cfg config.Config, run store.Run) (llm.Provider, string, err
 		Model: chosen.Model, MaxTokens: chosen.MaxTokens, MaxTokensField: chosen.MaxTokensField,
 		ContextWindow: chosen.ContextWindow, ReasoningMode: chosen.ReasoningMode,
 		ReasoningEffort: chosen.ReasoningEffort, ReasoningProfile: chosen.ReasoningProfile,
-		Temperature: chosen.Temperature,
-		Stream:      llm.StreamConfigFromSeconds(cfg.Runtime.StreamFirstTokenSeconds, cfg.Runtime.StreamIdleSeconds, cfg.Runtime.StreamMaxRetries, cfg.Runtime.StreamRetryBudgetSeconds, cfg.Runtime.StreamAttemptMaxSeconds),
+		Temperature: chosen.Temperature, TemperatureSet: chosen.TemperatureSet,
+		Stream: llm.StreamConfigFromSeconds(cfg.Runtime.StreamFirstTokenSeconds, cfg.Runtime.StreamIdleSeconds, cfg.Runtime.StreamMaxRetries, cfg.Runtime.StreamRetryBudgetSeconds, cfg.Runtime.StreamAttemptMaxSeconds),
 	}, nil)
 	if err != nil {
 		return nil, "", err

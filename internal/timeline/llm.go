@@ -22,15 +22,23 @@ import (
 // or a write tool. Without a Store it keeps the legacy single-shot prompt (the
 // fake providers in older tests use that path).
 type LLMPlanner struct {
-	Provider  llm.Provider
-	Model     string
+	Provider llm.Provider
+	Model    string
+	// Deprecated: ignored. The effective cap comes from effectiveAgentSettings;
+	// kept only so older tests/callers compile.
 	MaxTokens int
+	// Runtime supplies the fallback context window/output cap when the provider
+	// leaves them at zero.
+	Runtime config.RuntimeConfig
 	// Store enables the bounded read loop. It is the same timeline store the
 	// orchestrator reads; the planner never writes through it.
 	Store *Store
 	// ReadBudget bounds the read loop by wall clock. Zero means no wall clock
 	// (the loop still stops on a final plan; there is no step cap).
 	ReadBudget time.Duration
+	// Archive is the optional forensic sink for a competition/forensics run.
+	// Nil keeps the default behavior: no raw model exchange is written.
+	Archive agent.Archive
 }
 
 const plannerSystem = `You are the orchestrator of an evidence-native general-purpose agent.
@@ -61,7 +69,19 @@ Rules:
 - A team message or chat claim is never a finding. Only evidence-backed findings and the recorded timeline can settle a fact.
 - Never attempt to log in to or submit to a scoring platform. List captured flags verbatim in the final result so the human can verify them.`
 
-func (p *LLMPlanner) Plan(ctx context.Context, input PlanInput) (Plan, error) {
+func (p *LLMPlanner) Plan(ctx context.Context, input PlanInput) (plan Plan, err error) {
+	started := time.Now()
+	defer func() {
+		if p != nil && p.Archive != nil {
+			p.Archive.Status("planner", "plan_finished", map[string]any{
+				"durationMs":   time.Since(started).Milliseconds(),
+				"error":        archiveErrorText(err),
+				"assignments":  len(plan.Assignments),
+				"findings":     len(plan.Findings),
+				"goalAchieved": plan.GoalAchieved,
+			})
+		}
+	}()
 	if p == nil || p.Provider == nil {
 		return Plan{}, fmt.Errorf("timeline: nil planner provider")
 	}
@@ -92,20 +112,30 @@ func (p *LLMPlanner) Plan(ctx context.Context, input PlanInput) (Plan, error) {
 // and retry budget). Before this, the fallback used Provider.Chat and silently
 // dropped back to the legacy 10x300s / 50-minute retry path.
 func (p *LLMPlanner) chatOnce(ctx context.Context, req llm.Request) (llm.Response, error) {
+	started := time.Now()
+	var resp llm.Response
+	var err error
 	if provider, ok := p.Provider.(llm.StreamProvider); ok {
-		return provider.ChatStream(ctx, req, nil)
+		resp, err = provider.ChatStream(ctx, req, nil)
+	} else {
+		resp, err = p.Provider.Chat(ctx, req)
 	}
-	return p.Provider.Chat(ctx, req)
+	if p.Archive != nil {
+		p.Archive.LLM("planner", req, resp, err, time.Since(started))
+	}
+	return resp, err
 }
 
 // planSingleShot is the legacy plan path: one model call over the compact
 // PlanInput, with JSON repair. The bounded read loop falls back to it when its
 // wall clock closes.
 func (p *LLMPlanner) planSingleShot(ctx context.Context, input PlanInput) (Plan, error) {
+	settings := p.settings()
 	resp, err := p.chatOnce(ctx, llm.Request{
 		Model: p.Model, System: plannerSystem,
-		Messages:  []llm.Message{{Role: "user", Content: planInputText(input)}},
-		MaxTokens: p.MaxTokens,
+		Messages:    []llm.Message{{Role: "user", Content: planInputText(input)}},
+		MaxTokens:   settings.MaxTokens,
+		Temperature: settings.Temperature, TemperatureSet: settings.TemperatureSet,
 	})
 	if err != nil {
 		return Plan{}, err
@@ -131,12 +161,8 @@ func (p *LLMPlanner) planSingleShot(ctx context.Context, input PlanInput) (Plan,
 // Two attempts cover a model that answers the first repair with prose again.
 func (p *LLMPlanner) repairPlan(ctx context.Context, raw string, parseErr error) (Plan, error) {
 	lastErr := parseErr
-	maxTokens := p.MaxTokens
-	if maxTokens < 16000 {
-		// Truncation is a likely cause of the malformed plan; do not repair
-		// into the same output cap.
-		maxTokens = 16000
-	}
+	settings := p.settings()
+	maxTokens := settings.MaxTokens
 	for attempt := 0; attempt < 2; attempt++ {
 		current := raw
 		if strings.TrimSpace(current) == "" {
@@ -151,8 +177,9 @@ func (p *LLMPlanner) repairPlan(ctx context.Context, raw string, parseErr error)
 			Model: p.Model,
 			System: "You repair malformed JSON for an orchestrator. " +
 				"Return exactly one valid JSON object; never add prose or fences.",
-			Messages:         []llm.Message{{Role: "user", Content: prompt}},
-			MaxTokens:        maxTokens,
+			Messages:    []llm.Message{{Role: "user", Content: prompt}},
+			MaxTokens:   maxTokens,
+			Temperature: settings.Temperature, TemperatureSet: settings.TemperatureSet,
 			DisableReasoning: true,
 		})
 		if err != nil {
@@ -373,6 +400,9 @@ type AgentWorker struct {
 	// Secrets are the operator's configured credential values. The worker
 	// redacts only those from its own tool summaries.
 	Secrets []string
+	// Archive is the optional forensic raw-session sink. Nil disables it; the
+	// archive is write-only and never feeds the worker's context.
+	Archive agent.Archive
 }
 
 const workerSystem = `You are a generic problem-solving worker. You have no role and no fixed workflow.
@@ -395,7 +425,18 @@ If this path produced nothing, still write one negative finding titled "此路�
 TEAM (when team_post is available): publish a short signal as soon as you find something another member can use mid-run — a credential, a cross-branch bridge, a working attack payload (intelKind attack_vector, exploitableOnPeer true), or that this path is dead. Include the raw log line/payload/path in the raw field: a broadcast raw becomes public evidence, while audience:"private" raw is stored only for the recipient and never reaches the planner or other workers. The interpretation can be refuted later without erasing the observation. A chat claim is not a finding: restate it with raw evidence in task_result.
 Never attempt to log in to or submit to a scoring platform. Put captured flags verbatim into the result so the human can verify them.`
 
-func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (WorkerResult, error) {
+func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (result WorkerResult, err error) {
+	started := time.Now()
+	defer func() {
+		if w != nil && w.Archive != nil {
+			w.Archive.Status("worker", "run_finished", map[string]any{
+				"durationMs": time.Since(started).Milliseconds(),
+				"error":      archiveErrorText(err),
+				"evidence":   len(result.Evidence),
+				"findings":   len(result.Findings),
+			})
+		}
+	}()
 	if w == nil || w.Provider == nil || w.Store == nil {
 		return WorkerResult{}, fmt.Errorf("timeline: worker is not configured")
 	}
@@ -477,15 +518,10 @@ func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (WorkerResult,
 		Provider: w.Provider, Model: w.Model, Executor: runnerExecutor,
 		Gate: workerGateFor(w.Gate), Store: w.Store, RunID: run.ID, TaskID: input.Assignment.ID,
 		MaxIterations: w.MaxIterations, MaxToolChars: w.MaxToolChars, Sink: recorder,
+		Archive: w.Archive, ArchiveSource: "worker",
 	}
-	contextWindow := w.Config.Runtime.ContextWindow
-	if contextWindow <= 0 || contextWindow > 200000 {
-		contextWindow = 128000
-	}
-	if cw, ok := w.Provider.(interface{ ContextWindow() int }); ok && cw.ContextWindow() > 0 {
-		contextWindow = cw.ContextWindow()
-	}
-	runner.ContextWindow = contextWindow
+	settings := w.settings()
+	runner.ContextWindow = settings.ContextWindow
 	runner.CompactKeep = 16
 	system := workerSystem
 	if input.Assignment.Phase == AssignmentPhaseBootstrap {
@@ -503,11 +539,12 @@ func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (WorkerResult,
 	if extra := strings.TrimSpace(w.Context); extra != "" {
 		system += "\n\n" + extra
 	}
-	result, err := runner.Run(ctx, agent.TurnRequest{
-		System:    system,
-		Messages:  []llm.Message{{Role: "user", Content: workerInputText(input)}},
-		MaxTokens: 16000,
-		Inject:    inject,
+	turn, err := runner.Run(ctx, agent.TurnRequest{
+		System:      system,
+		Messages:    []llm.Message{{Role: "user", Content: workerInputText(input)}},
+		MaxTokens:   settings.MaxTokens,
+		Temperature: settings.Temperature, TemperatureSet: settings.TemperatureSet,
+		Inject: inject,
 	})
 	if err != nil {
 		return WorkerResult{}, err
@@ -515,7 +552,7 @@ func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (WorkerResult,
 	if captured, ok := collector.result(); ok {
 		return captured, nil
 	}
-	parsed, parseErr := ParseWorkerResult(result.Content)
+	parsed, parseErr := ParseWorkerResult(turn.Content)
 	if parseErr == nil && workerResultMeaningful(parsed) {
 		return parsed, nil
 	}
@@ -525,7 +562,7 @@ func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (WorkerResult,
 	// One malformed final message must not fail the whole assignment. Ask the
 	// model once to repair it; if that also fails, fail the assignment so the
 	// objective is not silently retired with zero evidence.
-	repaired, repairErr := w.repairResult(ctx, input, recorder.transcript(), result.Content, parseErr)
+	repaired, repairErr := w.repairResult(ctx, input, recorder.transcript(), turn.Content, parseErr)
 	if repairErr == nil && workerResultMeaningful(repaired) {
 		return repaired, nil
 	}
@@ -574,16 +611,34 @@ func observationDigestText(observations []string) string {
 // budget) exactly like the planner fallback. ConcludeTimeout still bounds the
 // whole conclusion from the outside.
 func (w *AgentWorker) chatOnce(ctx context.Context, req llm.Request) (llm.Response, error) {
+	started := time.Now()
+	var resp llm.Response
+	var err error
 	if provider, ok := w.Provider.(llm.StreamProvider); ok {
-		return provider.ChatStream(ctx, req, nil)
+		resp, err = provider.ChatStream(ctx, req, nil)
+	} else {
+		resp, err = w.Provider.Chat(ctx, req)
 	}
-	return w.Provider.Chat(ctx, req)
+	if w.Archive != nil {
+		w.Archive.LLM("worker", req, resp, err, time.Since(started))
+	}
+	return resp, err
 }
 
 // Conclude summarizes a failed or timed-out assignment without tools. It is
 // deliberately unable to create evidence or claim a solved result: only note,
 // asset, lead, negative and correction findings survive.
-func (w *AgentWorker) Conclude(ctx context.Context, input WorkerInput, failure string) (WorkerResult, error) {
+func (w *AgentWorker) Conclude(ctx context.Context, input WorkerInput, failure string) (result WorkerResult, err error) {
+	started := time.Now()
+	defer func() {
+		if w != nil && w.Archive != nil {
+			w.Archive.Status("worker", "conclude_finished", map[string]any{
+				"durationMs": time.Since(started).Milliseconds(),
+				"error":      archiveErrorText(err),
+				"findings":   len(result.Findings),
+			})
+		}
+	}()
 	if w == nil || w.Provider == nil {
 		return WorkerResult{}, fmt.Errorf("timeline: worker is not configured")
 	}
@@ -595,10 +650,14 @@ func (w *AgentWorker) Conclude(ctx context.Context, input WorkerInput, failure s
 		prompt += "\n\n## Tool observations of this assignment\n(none recorded)\n"
 	}
 	prompt += "\n\nReturn only one JSON object: {\"evidence\":[],\"findings\":[],\"note\":\"...\",\"done\":false}."
+	settings := w.settings()
 	resp, err := w.chatOnce(ctx, llm.Request{
 		Model: w.Model, System: workerConcludeSystem,
-		Messages:  []llm.Message{{Role: "user", Content: prompt}},
-		MaxTokens: 4000, DisableReasoning: true,
+		Messages:         []llm.Message{{Role: "user", Content: prompt}},
+		MaxTokens:        settings.MaxTokens,
+		Temperature:      settings.Temperature,
+		TemperatureSet:   settings.TemperatureSet,
+		DisableReasoning: true,
 	})
 	if err != nil {
 		return WorkerResult{}, err
@@ -638,6 +697,7 @@ func (w *AgentWorker) repairResult(ctx context.Context, input WorkerInput, trans
 		return WorkerResult{}, fmt.Errorf("timeline: worker provider is nil")
 	}
 	lastErr := parseErr
+	settings := w.settings()
 	for attempt := 0; attempt < 2; attempt++ {
 		current := raw
 		if strings.TrimSpace(current) == "" {
@@ -664,8 +724,9 @@ func (w *AgentWorker) repairResult(ctx context.Context, input WorkerInput, trans
 			System: "You repair malformed JSON for an autonomous worker. " +
 				"You are given the original task; ground the repaired result in the observations described there, never invent evidence. " +
 				"Return exactly one valid JSON object; never add prose or fences.",
-			Messages:         []llm.Message{{Role: "user", Content: prompt}},
-			MaxTokens:        16000,
+			Messages:    []llm.Message{{Role: "user", Content: prompt}},
+			MaxTokens:   settings.MaxTokens,
+			Temperature: settings.Temperature, TemperatureSet: settings.TemperatureSet,
 			DisableReasoning: true,
 		})
 		if err != nil {
@@ -1140,7 +1201,7 @@ func (e *workerExecutor) observeHidden(ctx context.Context, call llm.ToolCall, r
 
 func (e *workerExecutor) observeWith(ctx context.Context, call llm.ToolCall, hidden bool, run func(context.Context) (string, error)) (string, error) {
 	var shell *tool.ShellResult
-	callCtx := tool.WithShellObserver(ctx, func(result tool.ShellResult) {
+	callCtx := tool.ChainShellObserver(ctx, func(result tool.ShellResult) {
 		copied := result
 		shell = &copied
 	})
@@ -1190,7 +1251,7 @@ func (e *workerExecutor) ExecuteWithImages(ctx context.Context, call llm.ToolCal
 	}
 	var images []llm.Image
 	var shell *tool.ShellResult
-	callCtx := tool.WithShellObserver(ctx, func(result tool.ShellResult) {
+	callCtx := tool.ChainShellObserver(ctx, func(result tool.ShellResult) {
 		copied := result
 		shell = &copied
 	})

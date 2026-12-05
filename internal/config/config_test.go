@@ -63,8 +63,8 @@ func TestModelTokenDefaults(t *testing.T) {
 	}
 	cfg.Providers = []Provider{{Kind: "openai", MaxTokens: 0, MaxTokensField: "MAX_COMPLETION_TOKENS"}}
 	normalize(&cfg)
-	if cfg.Providers[0].MaxTokens != 32768 {
-		t.Fatalf("provider MaxTokens = %d, want 32768", cfg.Providers[0].MaxTokens)
+	if cfg.Providers[0].MaxTokens != 0 {
+		t.Fatalf("provider MaxTokens = %d, want 0 (inherit runtime)", cfg.Providers[0].MaxTokens)
 	}
 	if cfg.Providers[0].MaxTokensField != "max_completion_tokens" {
 		t.Fatalf("provider MaxTokensField = %q", cfg.Providers[0].MaxTokensField)

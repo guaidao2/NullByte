@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -98,18 +99,35 @@ func (s *Server) handleTimelineSnapshot(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) timelineWorker(run store.Run, provider llm.Provider, model string, gate agent.Gate) timeline.Worker {
+func (s *Server) timelineWorker(run store.Run, provider llm.Provider, model string, gate agent.Gate) (timeline.Worker, error) {
 	if s.workerFactory != nil {
-		return s.workerFactory(run, provider, model, gate)
+		return s.workerFactory(run, provider, model, gate), nil
 	}
 	// Every assignment runs in its own child process: the tool loop of one
 	// worker can never share memory, a panic or a deadline with this server.
 	cfg := s.Config()
-	worker := &timeline.ProcessWorker{
-		ConfigPath: config.Path(), DataDir: cfg.DataDir, Workspace: cfg.Workspace,
-		WorkerID: "api-worker", Timeout: cfg.Runtime.WorkerHardTimeout(),
+	// The child's cwd and file-tool root point at this run's own workspace, so
+	// two concurrent runs cannot read or overwrite each other's files. An
+	// isolated run whose directory disappeared is an error, never a silent
+	// fallback to the shared legacy root.
+	workspace, err := timeline.WorkspaceForRun(cfg.Workspace, run.ID, run.WorkspaceIsolated)
+	if err != nil {
+		return nil, err
 	}
-	return worker
+	worker := &timeline.ProcessWorker{
+		ConfigPath: config.Path(), DataDir: cfg.DataDir, Workspace: workspace,
+		Dir: workspace, WorkerID: "api-worker", Timeout: cfg.Runtime.WorkerHardTimeout(),
+	}
+	if run.SessionArchive {
+		archiveDir := timeline.SessionArchiveDir(cfg.DataDir, run.ID)
+		if archiveDir == "" {
+			return nil, fmt.Errorf("timeline: unsafe run id for session archive")
+		}
+		// The parent owns the archive; the child only writes its scratch side
+		// channel, never this path.
+		worker.ArchiveDir = archiveDir
+	}
+	return worker, nil
 }
 
 // timelineTeamConfig converts the runtime knobs into the war-room policy.
@@ -180,6 +198,26 @@ func (s *Server) handleTimelineRun(w http.ResponseWriter, r *http.Request) {
 		gate = agent.AllowAll{}
 	}
 
+	// A competition/forensics run records its planner exchanges in the
+	// server-owned data/archives/<runID> directory. This is the only place the
+	// flag is read: when it is off nothing is constructed and no directory is
+	// created. The worker never receives this path.
+	var plannerArchive agent.Archive
+	if run.SessionArchive {
+		archiveDir := timeline.SessionArchiveDir(s.Config().DataDir, run.ID)
+		if archiveDir == "" {
+			writeErr(w, http.StatusInternalServerError, errors.New("unsafe run id for session archive"))
+			return
+		}
+		sessionArchive, aerr := timeline.NewSessionArchive(
+			filepath.Join(archiveDir, timeline.SessionArchiveFile))
+		if aerr != nil {
+			writeErr(w, http.StatusInternalServerError, aerr)
+			return
+		}
+		plannerArchive = sessionArchive
+	}
+
 	var planner timeline.Planner
 	if s.plannerFactory != nil {
 		planner = s.plannerFactory(run, provider, model)
@@ -187,15 +225,22 @@ func (s *Server) handleTimelineRun(w http.ResponseWriter, r *http.Request) {
 		// The planner reads the timeline on demand through the bounded tool.
 		// 0 keeps "no wall clock"; every other value is the read-loop limit.
 		planner = &timeline.LLMPlanner{
-			Provider: provider, Model: model, MaxTokens: 4000,
-			Store: tstore, ReadBudget: runtimeCfg.PlannerReadBudget(),
+			Provider: provider, Model: model,
+			Runtime: runtimeCfg,
+			Store:   tstore, ReadBudget: runtimeCfg.PlannerReadBudget(),
+			Archive: plannerArchive,
 		}
 	}
 	var worker timeline.Worker
 	if s.workerFactory != nil {
 		worker = s.workerFactory(run, provider, model, gate)
 	} else {
-		worker = s.timelineWorker(run, provider, model, gate)
+		var werr error
+		worker, werr = s.timelineWorker(run, provider, model, gate)
+		if werr != nil {
+			writeErr(w, http.StatusInternalServerError, werr)
+			return
+		}
 	}
 
 	teamCfg := timelineTeamConfig(runtimeCfg)
@@ -238,6 +283,17 @@ func (s *Server) handleTimelineRun(w http.ResponseWriter, r *http.Request) {
 	s.runs.begin(run.ID)
 	defer s.runs.end(run.ID)
 	plans, ran, err := service.Run(runCtx, run.ID, "api-worker")
+	if plannerArchive != nil {
+		if sessionArchive, ok := plannerArchive.(*timeline.SessionArchive); ok && sessionArchive.Err() != nil {
+			log.Printf("timeline: run %s archive: %v", run.ID, sessionArchive.Err())
+			_ = s.store.PauseRunIfActive(run.ID, store.PauseReasonError)
+			_, _ = tstore.Append(context.WithoutCancel(runCtx), timeline.Event{
+				RunID: run.ID, Actor: "orchestrator", Kind: timeline.EventArchiveError,
+				Summary: "取证归档写入失败，run 已暂停",
+				Body:    sessionArchive.Err().Error(),
+			})
+		}
+	}
 	wallTimedOut = runtimeCfg.TimelineRunWallSeconds > 0 &&
 		errors.Is(runCtx.Err(), context.DeadlineExceeded)
 	if wallTimedOut {

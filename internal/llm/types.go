@@ -54,6 +54,9 @@ type Request struct {
 	Tools       []ToolSpec
 	MaxTokens   int
 	Temperature float64
+	// TemperatureSet distinguishes an explicit temperature of 0 from "use the
+	// provider default". Adapters send temperature only when this is true.
+	TemperatureSet bool
 	// DisableReasoning forces this call to run without thinking. Internal
 	// bookkeeping calls (compaction/summarization) use it so a thinking model
 	// does not spend the whole output budget on reasoning and return no text.
@@ -109,6 +112,9 @@ type Config struct {
 	ReasoningEffort  string
 	ReasoningProfile string
 	Temperature      float64
+	// TemperatureSet tells adapters whether Temperature is an explicit value
+	// (including explicit 0) or an unset default.
+	TemperatureSet bool
 	// Stream carries transport-level stall/retry policy for streaming calls.
 	// The zero value disables the deadlines and retries; callers that want the
 	// production defaults pass StreamConfigFromSeconds(60, 90, 3, 900, 300).

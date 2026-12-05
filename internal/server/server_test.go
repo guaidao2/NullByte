@@ -25,6 +25,9 @@ func newTestServer(t *testing.T, withProvider bool) (*Server, *store.Store, *htt
 	cfg.DataDir = filepath.Join(dir, "data")
 	cfg.Workspace = filepath.Join(dir, "workspace")
 	cfg.Listen = "127.0.0.1:0"
+	// Tests exercise the full export from the test client (loopback); the
+	// default is deliberately false in real configurations.
+	cfg.FullExportAllowLoopback = true
 	if withProvider {
 		cfg.Providers = []config.Provider{{
 			ID: "p1", Kind: "openai", BaseURL: "https://llm.invalid/v1",

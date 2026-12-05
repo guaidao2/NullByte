@@ -172,14 +172,97 @@ go run ./cmd/nullbyte -l 127.0.0.1:8787
 cd web && npm run dev   # optional UI dev server
 ```
 
-Build for another platform:
+Release builds are Linux-only:
 
 ```bash
-GOOS=windows GOARCH=amd64 bash scripts/build.sh
+GOOS=linux GOARCH=amd64 bash scripts/build.sh
 ```
 
-> Worker subprocesses share the same OS user and workspace as the server. For evaluation
-> runs, reset the workspace (keep only your attachment) before starting a new run.
+> Worker subprocesses share the same OS user as the server, but each run now has
+> its own workspace at `workspace/<runID>/`. Put any starting attachment there;
+> runs created before per-run isolation fall back to the shared workspace.
+
+---
+
+## Forensic archive
+
+The database is always the core: the agent's reads, writes, scheduling, queries
+and evidence chain all live in SQLite. The raw archive is **an optional,
+write-only artifact for humans**, never a source the agent reads.
+
+- **Off by default.** A run only writes raw sessions when it is created with
+  **Full session archive (competition / forensics)** in the UI (API:
+  `"sessionArchive": true`). Normal runs create no directory and pay no cost.
+- **Per-run workspace.** Every new run executes in `workspace/<runID>/`;
+  `ProcessWorker`'s cwd and the file tools' root both point there, so two runs
+  cannot see each other's files. The run records an explicit isolated/legacy
+  marker at creation: an isolated run whose directory disappeared is an error,
+  not a silent fallback to the shared root. Deleting a run (or its project)
+  removes only that run's directory.
+- **Archive location is server-owned.** The raw archive lives in
+  `data/archives/<runID>/`, not in the worker workspace. The worker never gets
+  that path: it streams records over an inherited stdout pipe
+  (`cmd.Stdout`, not a worker-writable file) and the parent process is the only
+  writer of the authoritative file. The directory is `0700` and files are
+  `0600`; symlinks, hard links and non-regular files are refused, and the
+  directory is re-checked (including ancestors) before every append.
+- **What is archived**:
+  - `planner.jsonl` — complete planner requests (system, messages, tools) and
+    responses, including reasoning;
+  - `<assignmentID>.jsonl` — complete worker model requests/responses, every
+    tool call with full arguments, and every tool result with the output, exit
+    code, stdout/stderr and duration; tool-level caps (`read_file` window,
+    `grep`/`list_dir` limits) are recorded as `truncations`;
+  - for archived runs the full pre-truncation shell stdout/stderr are written
+    as content-addressed `*.raw` files next to the JSONL and referenced by
+    name/sha256/size (the `.raw` file is marked truncated if it exceeded the
+    32 MiB capture cap). The model still sees the normal clipped output.
+  Each LLM call is one atomic `llm_exchange` record (request and response
+  together), lines are written in one atomic write and fsynced, and each line
+  carries `prevHash`/`hash` (a sha256 hash chain). A per-run manifest records
+  the expected files, record counts, last hashes and sizes **and** is mirrored
+  into the database, so deletion/truncation is detectable. The manifest anchor
+  is monotonic: reopening an archive can raise it when the file grew, but a
+  shorter/changed file never shrinks the anchor and is reported as
+  `partial`/`truncated`. The child stream and parent drain are bounded
+  (64 MiB total, adaptive drain timeout); hitting the cap marks the archive
+  incomplete. There is **no redaction**; the subtimeline stays
+  summarized/redacted.
+- **0a legacy archives are preserved, not migrated.** A run migrated from
+  `0a781a4` keeps its old `workspace/<runID>/.nullbyte/sessions` directory
+  exactly where it is. Full export adds a separate `legacyArchive` section with
+  `legacy: true` and `verified: false`; those files are shown read-only, never
+  re-encoded, never merged into `sessions`, and the source directory is never
+  deleted. `archiveVerified` is false whenever a legacy section is present.
+- **Two exports** (`GET /api/runs/{id}/export`):
+  - `scope=timeline` (default, unchanged): run/goal/events/findings/assignments
+    from the database. This is the everyday export.
+  - `scope=full` (competition / forensics): the same database data plus the
+    subtimeline, genesis/meta anchors, team trust/deliveries, brief/checkpoint,
+    `teamMessages` (including private messages), `privateEvidence`, and
+    `sessions` (readable raw JSONL plus raw-file metadata). If the run opted in
+    at creation, a stopped run returns `200` even if the archive is damaged:
+    DB primary data is complete and the archive section reports
+    `archiveStatus: ok|partial|missing`, `archiveVerified`, `missingFiles`,
+    `truncatedFiles` and `archiveError`. A running run returns `409` because a
+    consistent DB+archive snapshot cannot be taken while it advances (the
+    default timeline export still returns `200`). Only a run created without
+    the archive also returns `409`. It deliberately
+    **does not include workspace files, attachments or generated artifacts**.
+- **Full-export access.** Full exports contain unredacted exchanges and private
+  data. By default the login account must be enabled and a valid session
+  presented; `fullExportAllowLoopback` is an explicit opt-in for loopback-only
+  use, and requests carrying forwarding headers never qualify. Every
+  allow/deny is recorded in the run's audit log. Same-OS-user filesystem
+  attacks (swapping `data/archives` for a symlink between checks) remain an
+  accepted residual: the server revalidates every ancestor before each
+  open/read/delete, but it cannot fully close a TOCTOU window against the same
+  user; a different service user or container is required for that.
+  the run's audit log.
+
+The full export is a forensic bundle, not an agent input: nothing in
+`planner.jsonl` or `<assignmentID>.jsonl` is ever injected into the planner's or
+a worker's context.
 
 ---
 
@@ -195,6 +278,8 @@ Runtime knobs (0 means "not set" unless stated):
 |---|---|
 | `timelineWorkers` | parallel worker slots |
 | `timelineEvents` | event window passed to the planner |
+| `maxOutputTokens` | runtime fallback for the per-reply output cap (0 = default 32,768); `providers[].maxTokens` wins when set |
+| `contextWindow` | runtime fallback context budget (0 = default 1,000,000); `providers[].contextWindow` wins when set |
 | `timelineAssignmentSoftSeconds` | soft budget per assignment (0 = none) |
 | `timelineAssignmentHardSeconds` | hard timeout per assignment (0 = none) |
 | `timelineRunWallSeconds` | wall clock for the whole run (0 = none) |
@@ -205,6 +290,16 @@ Runtime knobs (0 means "not set" unless stated):
 | `streamMaxRetries` | transport retries (default 3) |
 | `streamRetryBudgetSeconds` | cumulative retry budget (default 900) |
 | `streamAttemptMaxSeconds` | max silence per attempt (default 300) |
+
+Per-provider model settings: `providers[].contextWindow`, `providers[].maxTokens`
+and `providers[].temperature`. A zero context/output value inherits the runtime
+fallback above (then the built-in default); explicit values are validated in
+the `4096–1,000,000` (context) and `256–200,000` (output) ranges. `temperature`
+is `0–2`; `temperatureSet=true` makes an explicit `0` really send `0` (otherwise
+the field is omitted and the model default applies). The planner and every
+worker share the same resolved values; there is no worker-only context clamp.
+Hand-edited invalid configs fail at startup (`config.Load` validates), and the
+UI/API rejects them with `400`.
 
 ---
 
@@ -224,7 +319,7 @@ All endpoints require the normal auth/same-origin middleware.
 | `POST` | `/api/runs/{id}/timeline/cancel` | stop the run / release claims |
 | `POST` | `/api/runs/{id}/timeline/reopen` | reopen an achieved goal with a reason |
 | `POST` | `/api/runs/{id}/timeline/pause-batch` | stop claiming new work, keep running workers |
-| `GET` | `/api/runs/{id}/export` | download the run as JSON |
+| `GET` | `/api/runs/{id}/export` | download the run as JSON (`scope=timeline` default, `full` for the forensic bundle) |
 | `DELETE` | `/api/runs/{id}` | delete the run and all run-scoped data |
 
 ---

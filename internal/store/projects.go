@@ -17,6 +17,9 @@ func (s *Store) migrate() error {
 	if err := s.ensureColumn("runs", "title", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
+	if err := s.ensureColumn("runs", "acceptance", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
 	if err := s.ensureColumn("messages", "reasoning", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return err
 	}
@@ -27,6 +30,20 @@ func (s *Store) migrate() error {
 		return err
 	}
 	if err := s.ensureColumn("runs", "pause_reason", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	// Session archive is an opt-in, run-scoped forensic switch. Existing runs
+	// stay off: an upgrade must never start writing raw exchanges on its own.
+	if err := s.ensureColumn("runs", "session_archive", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	// Existing rows default to 0 (legacy shared-workspace runs). Every run
+	// created by this build inserts 1, so a run can only fall back to the shared
+	// root when it was already legacy before the upgrade.
+	if err := s.ensureColumn("runs", "workspace_isolated", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	if err := s.ensureColumn("runs", "legacy_archive", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
 	if _, err := s.DB.Exec(`CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_id, created_at DESC)`); err != nil {

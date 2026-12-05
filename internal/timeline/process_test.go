@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/guaidao2/nullbyte/internal/llm"
 )
 
 // TestProcessWorkerHelper is the body of the fake child process used by the
@@ -53,6 +55,41 @@ func TestProcessWorkerHelper(t *testing.T) {
 		// child takes 1.2s and must still be allowed to finish normally. It
 		// then falls through to write a normal result.
 		time.Sleep(1200 * time.Millisecond)
+	case "archive":
+		// The child only knows that stdout carries archive records; it never
+		// receives the authoritative archive directory.
+		if !task.ArchiveToStdout || strings.Contains(string(data), "archives") || strings.Contains(string(data), "archiveLog") {
+			os.Exit(13)
+		}
+		side := NewSidecarArchive(os.Stdout)
+		side.LLM("worker",
+			llm.Request{Model: "test-model"},
+			llm.Response{Content: "CHILD-ARCHIVE-MARKER", Reasoning: "child-reasoning"}, nil, time.Millisecond)
+		if err := side.Close(); err != nil {
+			os.Exit(14)
+		}
+	case "leak":
+		// A background process inherits the archive stdout fd and keeps it open
+		// after this worker exits. The parent must time out its drain wait.
+		var background *exec.Cmd
+		if runtime.GOOS == "windows" {
+			background = exec.Command("cmd", "/c", "timeout", "/t", "10", "/nobreak")
+		} else {
+			background = exec.Command("sleep", "10")
+		}
+		background.Stdout = os.Stdout
+		if err := background.Start(); err != nil {
+			os.Exit(15)
+		}
+	case "cwd":
+		// Prove the dispatcher starts the child in the run's workspace.
+		cwd, err := os.Getwd()
+		if err != nil {
+			os.Exit(11)
+		}
+		if err := os.WriteFile(filepath.Join(cwd, "cwd-marker.txt"), []byte(cwd), 0o600); err != nil {
+			os.Exit(12)
+		}
 	case "spawn":
 		// Start a grandchild that writes a marker after a few seconds, then
 		// hang. If the dispatcher only kills the direct child, the marker will
@@ -120,6 +157,11 @@ func TestProcessWorkerHelper(t *testing.T) {
 	if err := os.WriteFile(resultPath, out, 0o600); err != nil {
 		os.Exit(6)
 	}
+	if os.Getenv("NULLBYTE_PROCESS_WORKER_MODE") == "archive" || os.Getenv("NULLBYTE_PROCESS_WORKER_MODE") == "leak" {
+		// The testing framework would print PASS to stdout after this function
+		// returns; stdout is the archive pipe in these modes.
+		os.Exit(0)
+	}
 }
 
 // helperPaths reads the task/result paths the parent appended after the
@@ -156,6 +198,41 @@ func testWorkerInput() WorkerInput {
 	return WorkerInput{
 		Goal:       Goal{Description: "ship it", Acceptance: "green build"},
 		Assignment: Assignment{ID: "assign-1", RunID: "run-1", Target: "example.test", Objective: "probe"},
+	}
+}
+
+func TestProcessWorkerParentOwnsArchive(t *testing.T) {
+	worker := helperWorker(t, "archive")
+	archiveDir := filepath.Join(t.TempDir(), "archives", "run-1")
+	worker.ArchiveDir = archiveDir
+	if _, err := worker.Run(context.Background(), testWorkerInput()); err != nil {
+		t.Fatalf("process worker: %v", err)
+	}
+	read, err := ReadSessionArchive(archiveDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !read.Verified {
+		t.Fatalf("parent archive failed verification: %s", read.VerificationError)
+	}
+	if len(read.Files) != 1 || !strings.Contains(read.Files[0].Content, "CHILD-ARCHIVE-MARKER") {
+		t.Fatalf("parent did not ingest the child records: %+v", read.Files)
+	}
+}
+
+// A background process that inherited the archive stdout fd must not make the
+// dispatcher wait forever for pipe EOF.
+func TestProcessWorkerArchivePipeDrainTimeout(t *testing.T) {
+	worker := helperWorker(t, "leak")
+	worker.ArchiveDir = filepath.Join(t.TempDir(), "archives", "run-leak")
+	started := time.Now()
+	_, err := worker.Run(context.Background(), testWorkerInput())
+	elapsed := time.Since(started)
+	if err == nil {
+		t.Fatal("fd-leaking worker unexpectedly succeeded")
+	}
+	if elapsed > 9*time.Second {
+		t.Fatalf("archive drain took %s; timeout did not bound it", elapsed)
 	}
 }
 
@@ -305,6 +382,23 @@ func TestProcessWorkerDefaultArgs(t *testing.T) {
 	want := []string{"timeline-worker", "--task", "task.json", "--result", "result.json"}
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("args = %v, want %v", got, want)
+	}
+}
+
+func TestProcessWorkerRunsInConfiguredWorkspaceCwd(t *testing.T) {
+	worker := helperWorker(t, "cwd")
+	runWorkspace := filepath.Join(worker.Workspace, "run-1")
+	if err := os.MkdirAll(runWorkspace, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	worker.Workspace = runWorkspace
+	worker.Dir = runWorkspace
+	if _, err := worker.Run(context.Background(), testWorkerInput()); err != nil {
+		t.Fatalf("process worker: %v", err)
+	}
+	marker := filepath.Join(runWorkspace, "cwd-marker.txt")
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("child did not run in %s: %v", runWorkspace, err)
 	}
 }
 

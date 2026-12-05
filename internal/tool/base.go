@@ -4,7 +4,9 @@ package tool
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -181,27 +183,90 @@ func integer(desc string) map[string]any {
 	return map[string]any{"type": "integer", "description": desc}
 }
 
-func (e Env) resolve(path string) string {
+// resolve maps a tool path to a real filesystem path inside the workspace. It
+// returns an error (never a sentinel path that a write tool could create) when
+// the lexical path or its resolved symlinks leave the workspace.
+func (e Env) resolve(path string) (string, error) {
 	base := strings.TrimSpace(e.Workspace)
 	if base == "" {
 		base = "."
 	}
-	base, err := filepath.Abs(base)
+	absBase, err := filepath.Abs(base)
 	if err != nil {
-		return base
+		return "", err
+	}
+	realBase := absBase
+	if resolved, evalErr := filepath.EvalSymlinks(absBase); evalErr == nil {
+		realBase = resolved
 	}
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return base
+		return realBase, nil
 	}
 	full := path
 	if !filepath.IsAbs(full) {
-		full = filepath.Join(base, full)
+		full = filepath.Join(absBase, full)
 	}
 	full = filepath.Clean(full)
-	rel, err := filepath.Rel(base, full)
+	rel, err := filepath.Rel(absBase, full)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return filepath.Join(base, ".__blocked_path__")
+		return "", fmt.Errorf("path %q escapes the workspace", path)
 	}
-	return full
+	// A lexical path inside the workspace can still be a symlink to the host or
+	// to another run's archive. Resolve the real path and re-check containment;
+	// for a not-yet-existing file resolve the deepest existing ancestor.
+	resolved, ok := resolveRealPath(full)
+	if !ok {
+		return "", fmt.Errorf("cannot resolve path %q", path)
+	}
+	realRel, err := filepath.Rel(realBase, resolved)
+	if err != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes the workspace through a symlink", path)
+	}
+	return resolved, nil
+}
+
+// resolveRealPath resolves symlinks in path. A missing trailing component is
+// allowed (write_file creates it), but any existing component that is still a
+// symlink after EvalSymlinks failed (e.g. a dangling link) is refused instead
+// of being stacked back as if it were a normal missing directory.
+func resolveRealPath(path string) (string, bool) {
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved, true
+	}
+	missing := []string{}
+	current := path
+	for {
+		info, lstatErr := os.Lstat(current)
+		switch {
+		case lstatErr == nil:
+			if info.Mode()&os.ModeSymlink != 0 {
+				// Dangling/cross-boundary link: never treat it as a normal
+				// missing path segment.
+				return "", false
+			}
+			if len(missing) > 0 && !info.IsDir() {
+				return "", false
+			}
+			// EvalSymlinks failed for an existing, non-symlink component
+			// (permission, loop elsewhere); refuse rather than guess.
+			return "", false
+		case !errors.Is(lstatErr, os.ErrNotExist):
+			return "", false
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", false
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
+		resolved, err := filepath.EvalSymlinks(current)
+		if err != nil {
+			continue
+		}
+		for index := len(missing) - 1; index >= 0; index-- {
+			resolved = filepath.Join(resolved, missing[index])
+		}
+		return resolved, true
+	}
 }

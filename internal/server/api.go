@@ -117,16 +117,20 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 }
 
 type createRunRequest struct {
-	ProjectID     string             `json:"projectId"`
-	Title         string             `json:"title"`
-	Target        string             `json:"target"`
-	Objective     string             `json:"objective"`
-	Authorization string             `json:"authorization"`
-	Scope         string             `json:"scope"`
-	ProviderID    string             `json:"providerId"`
-	Model         string             `json:"model"`
-	GoalMode      *bool              `json:"goalMode,omitempty"`
-	Constraints   []model.Constraint `json:"constraints"`
+	ProjectID     string `json:"projectId"`
+	Title         string `json:"title"`
+	Target        string `json:"target"`
+	Objective     string `json:"objective"`
+	Acceptance    string `json:"acceptance"`
+	Authorization string `json:"authorization"`
+	Scope         string `json:"scope"`
+	ProviderID    string `json:"providerId"`
+	Model         string `json:"model"`
+	GoalMode      *bool  `json:"goalMode,omitempty"`
+	// SessionArchive opts the run into the raw forensic archive (competition /
+	// forensics only). Off by default; the switch is stored on the run.
+	SessionArchive bool               `json:"sessionArchive,omitempty"`
+	Constraints    []model.Constraint `json:"constraints"`
 }
 
 func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {

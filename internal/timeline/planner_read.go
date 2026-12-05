@@ -63,13 +63,19 @@ func (p *LLMPlanner) planRead(ctx context.Context, input PlanInput, runID string
 		// 0 means no iteration cap: the wall clock (or a final plan) is the
 		// only stop condition, exactly like the rest of the kernel.
 		MaxIterations: 0, MaxToolChars: 24000,
+		Archive: p.Archive, ArchiveSource: "planner",
 	}
+	settings := p.settings()
+	runner.ContextWindow = settings.ContextWindow
+	runner.CompactKeep = 16
 	result, err := runner.Run(readCtx, agent.TurnRequest{
 		System: plannerSystem + plannerToolInstructions,
 		Messages: []llm.Message{{
 			Role: "user", Content: plannerReadInputText(input, overview),
 		}},
-		MaxTokens: p.MaxTokens,
+		MaxTokens:      settings.MaxTokens,
+		Temperature:    settings.Temperature,
+		TemperatureSet: settings.TemperatureSet,
 	})
 	if err != nil {
 		if readCtx.Err() != nil && ctx.Err() == nil {

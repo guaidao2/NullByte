@@ -8,10 +8,12 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/guaidao2/nullbyte/internal/agent"
 	"github.com/guaidao2/nullbyte/internal/config"
 	"github.com/guaidao2/nullbyte/internal/llm"
 	"github.com/guaidao2/nullbyte/internal/store"
@@ -52,8 +54,8 @@ func runTimeline(args []string) {
 		Model: chosen.Model, MaxTokens: chosen.MaxTokens, MaxTokensField: chosen.MaxTokensField,
 		ContextWindow: chosen.ContextWindow, ReasoningMode: chosen.ReasoningMode,
 		ReasoningEffort: chosen.ReasoningEffort, ReasoningProfile: chosen.ReasoningProfile,
-		Temperature: chosen.Temperature,
-		Stream:      llm.StreamConfigFromSeconds(cfg.Runtime.StreamFirstTokenSeconds, cfg.Runtime.StreamIdleSeconds, cfg.Runtime.StreamMaxRetries, cfg.Runtime.StreamRetryBudgetSeconds, cfg.Runtime.StreamAttemptMaxSeconds),
+		Temperature: chosen.Temperature, TemperatureSet: chosen.TemperatureSet,
+		Stream: llm.StreamConfigFromSeconds(cfg.Runtime.StreamFirstTokenSeconds, cfg.Runtime.StreamIdleSeconds, cfg.Runtime.StreamMaxRetries, cfg.Runtime.StreamRetryBudgetSeconds, cfg.Runtime.StreamAttemptMaxSeconds),
 	}, nil)
 	if err != nil {
 		log.Fatalf("provider: %v", err)
@@ -65,6 +67,14 @@ func runTimeline(args []string) {
 	tstore, err := timeline.New(st)
 	if err != nil {
 		log.Fatalf("timeline: %v", err)
+	}
+	timeline.SetArchiveManifestSink(func(manifest timeline.ArchiveManifest) error {
+		return tstore.SaveArchiveManifest(manifest.RunID, manifest)
+	})
+	if isolated, migrateErr := timeline.MigrateRunLayouts(st, cfg.Workspace); migrateErr != nil {
+		log.Printf("timeline: layout migration: %v", migrateErr)
+	} else if isolated > 0 {
+		log.Printf("timeline: layout migration: marked %d run(s) isolated", isolated)
 	}
 	if _, err := timeline.EnsureGoalForRun(context.Background(), tstore, run); err != nil {
 		log.Fatalf("timeline goal: %v", err)
@@ -101,8 +111,13 @@ func runTimeline(args []string) {
 	if cfg.Runtime.TeamIdleReportSeconds > 0 {
 		teamCfg.IdleReportAfter = time.Duration(cfg.Runtime.TeamIdleReportSeconds) * time.Second
 	}
+	workspace, err := timeline.WorkspaceForRun(cfg.Workspace, run.ID, run.WorkspaceIsolated)
+	if err != nil {
+		log.Fatalf("timeline: workspace: %v", err)
+	}
 	processWorker := &timeline.ProcessWorker{
-		ConfigPath: config.Path(), DataDir: cfg.DataDir, Workspace: cfg.Workspace,
+		ConfigPath: config.Path(), DataDir: cfg.DataDir,
+		Workspace: workspace, Dir: workspace,
 		WorkerID: *workerID,
 		// The canonical hard timeout is timelineAssignmentHardSeconds; the
 		// deprecated timelineWorkerTimeoutSeconds is only a fallback. The
@@ -110,13 +125,31 @@ func runTimeline(args []string) {
 		// disagree.
 		Timeout: cfg.Runtime.WorkerHardTimeout(),
 	}
+	var plannerArchive agent.Archive
+	if run.SessionArchive {
+		archiveDir := timeline.SessionArchiveDir(cfg.DataDir, run.ID)
+		if archiveDir == "" {
+			log.Fatalf("timeline: unsafe run id for session archive")
+		}
+		sessionArchive, aerr := timeline.NewSessionArchive(
+			filepath.Join(archiveDir, timeline.SessionArchiveFile))
+		if aerr != nil {
+			log.Fatalf("timeline: session archive: %v", aerr)
+		}
+		plannerArchive = sessionArchive
+		// The parent is the only archive writer; the child gets a scratch side
+		// channel through the task file.
+		processWorker.ArchiveDir = archiveDir
+	}
 	service := &timeline.Service{
 		Store: tstore,
 		Orchestrator: &timeline.Orchestrator{
 			Store: tstore, MaxAssignments: cfg.Runtime.TimelineAssignments, MaxEvents: cfg.Runtime.TimelineEvents,
 			Planner: &timeline.LLMPlanner{
-				Provider: provider, Model: model, MaxTokens: 4000,
-				Store: tstore, ReadBudget: cfg.Runtime.PlannerReadBudget(),
+				Provider: provider, Model: model,
+				Runtime: cfg.Runtime,
+				Store:   tstore, ReadBudget: cfg.Runtime.PlannerReadBudget(),
+				Archive: plannerArchive,
 			},
 			Team: teamCfg,
 		},
@@ -134,6 +167,19 @@ func runTimeline(args []string) {
 		BootstrapBudget:           cfg.Runtime.BootstrapSoftBudget(),
 	}
 	plans, ran, runErr := service.Run(runCtx, run.ID, *workerID)
+	if plannerArchive != nil {
+		if sessionArchive, ok := plannerArchive.(*timeline.SessionArchive); ok && sessionArchive.Err() != nil {
+			log.Printf("timeline: archive write failed: %v", sessionArchive.Err())
+			_, _ = tstore.Append(context.WithoutCancel(runCtx), timeline.Event{
+				RunID: run.ID, Actor: "orchestrator", Kind: timeline.EventArchiveError,
+				Summary: "取证归档写入失败", Body: sessionArchive.Err().Error(),
+			})
+			_ = st.PauseRunIfActive(run.ID, store.PauseReasonError)
+			if runErr == nil {
+				runErr = sessionArchive.Err()
+			}
+		}
+	}
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
 		_ = st.PauseRunIfActive(run.ID, store.PauseReasonTimeout)
 		_, _ = tstore.Append(context.WithoutCancel(runCtx), timeline.Event{

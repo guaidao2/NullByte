@@ -1,9 +1,15 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/guaidao2/nullbyte/internal/config"
+	"github.com/guaidao2/nullbyte/internal/llm"
+	"github.com/guaidao2/nullbyte/internal/timeline"
 )
 
 func TestWorkerToolSurface(t *testing.T) {
@@ -28,4 +34,39 @@ func TestWorkerToolSurface(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The authoritative archive lives outside the worker workspace, so the file
+// tools cannot read it even when handed the absolute path.
+func TestWorkerFileToolsCannotReachArchive(t *testing.T) {
+	root := t.TempDir()
+	dataDir := filepath.Join(root, "data")
+	workspace := filepath.Join(root, "workspace", "run-a")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	archiveDir := timeline.SessionArchiveDir(dataDir, "run-a")
+	archive, err := timeline.NewSessionArchive(filepath.Join(archiveDir, timeline.SessionArchiveFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive.Status("planner", "started", nil)
+	cfg := config.Default()
+	cfg.Workspace = workspace
+	cfg.DataDir = dataDir
+	reg := WorkerTools(cfg, nil)
+	for _, call := range []llm.ToolCall{
+		{Name: "read_file", Arguments: json.RawMessage(`{"path":` + quoteJSON(filepath.Join(archiveDir, timeline.SessionArchiveFile)) + `}`)},
+		{Name: "list_dir", Arguments: json.RawMessage(`{"path":` + quoteJSON(archiveDir) + `}`)},
+	} {
+		out, err := reg.Execute(context.Background(), call)
+		if err == nil {
+			t.Fatalf("%s reached the server archive: %q", call.Name, out)
+		}
+	}
+}
+
+func quoteJSON(value string) string {
+	raw, _ := json.Marshal(value)
+	return string(raw)
 }

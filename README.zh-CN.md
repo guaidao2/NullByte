@@ -159,14 +159,67 @@ go run ./cmd/nullbyte -l 127.0.0.1:8787
 cd web && npm run dev   # 可选，前端开发服务器
 ```
 
-交叉编译：
+发布构建仅支持 Linux：
 
 ```bash
-GOOS=windows GOARCH=amd64 bash scripts/build.sh
+GOOS=linux GOARCH=amd64 bash scripts/build.sh
 ```
 
-> worker 子进程与服务器共用同一个 OS 用户和工作区。做评测前，先重置工作区（只保留
-> 附件），再开新 run，避免上一轮产物被复用。
+> worker 子进程与服务器共用同一个 OS 用户，但每个 run 现在有独立工作区
+> `workspace/<runID>/`。开跑前的附件放进这个目录即可；没有该目录的老 run 会回退到共享
+> 工作区，保持兼容。
+
+---
+
+## 取证归档与双导出
+
+数据库永远是核心：agent 的读写、调度、查询、证据链都在 SQLite。原始归档**只是给人看的、
+可选的写入型产物**，agent 从不读它。
+
+- **默认关闭。** 只有创建 run 时勾选 **完整会话归档（比赛 / 取证）**（API：
+  `"sessionArchive": true`）才会写原始会话；普通 run 不建目录、没有额外开销。
+- **per-run 工作区。** 新 run 都在 `workspace/<runID>/` 下执行，`ProcessWorker` 的 cwd
+  和文件工具根目录都指向这里，两个 run 互相看不到对方文件。run 创建时会持久化
+  isolated/legacy 标记：已隔离的 run 目录被删会直接报错，不会静默回退共享根；
+  删除 run（或项目）只清理对应 run 的目录。
+- **归档由服务器持有。** 原始归档在 `data/archives/<runID>/`，不在 worker 工作区。
+  worker 拿不到这个路径：它通过继承的 stdout 管道（`cmd.Stdout`，不是 worker 可写的文件）
+  上报记录，父进程才是权威归档的唯一写者。目录 `0700`、文件 `0600`，拒绝符号链接、
+  硬链接和非普通文件；每次 append 前都会重新检查目录及其父目录。
+- **归档内容**：
+  - `planner.jsonl` —— planner 的完整请求（system、messages、tools）与响应，含 reasoning；
+  - `<assignmentID>.jsonl` —— worker 的完整模型请求/响应、每次 tool 调用的完整参数，以及
+    tool 结果的输出、exit、stdout/stderr 与耗时；`read_file` 窗口、`grep`/`list_dir`
+    上限等工具级裁剪会记成 `truncations`；
+  - 归档 run 的 shell 完整 stdout/stderr（截断前）会写成内容寻址的 `*.raw` 文件，与
+    JSONL 同目录，行内引用 name/sha256/size（超过 32 MiB 采集上限时标记 truncated）。
+    模型看到的仍是正常裁剪后的输出。
+  每次模型调用是一条原子 `llm_exchange` 记录（request/response 一起）；JSONL 单次原子
+  写入并 fsync；每行带 `prevHash`/`hash`（sha256 hash chain）。每个 run 的 manifest
+  记录预期文件、记录数、最后 hash、大小，并在 DB 里再存一份，所以删除/截断可被发现。
+  manifest anchor 只增不减：文件变长可以扫描后向上校正，文件变短/内容变化绝不改小，
+  一律标 `partial`/`truncated`。child 流与父端排水都有上限（总 64 MiB、动态排水超时），
+  超限标 incomplete。**不脱敏**；subtimeline 仍是摘要+脱敏。
+- **0a 旧归档只保留、不迁移。** 从 `0a781a4` 升级的 run 保留原来的
+  `workspace/<runID>/.nullbyte/sessions` 目录不动。full 导出单列
+  `legacyArchive`（`legacy: true`、`verified: false`），只读展示，不重编码、不并入
+  `sessions`，源目录永不删除；只要存在 legacy 区，顶层 `archiveVerified` 就是 false。
+- **两种导出**（`GET /api/runs/{id}/export`）：
+  - `scope=timeline`（默认，行为不变）：从 DB 导出 run/goal/events/findings/assignments，
+    日常用。
+  - `scope=full`（比赛 / 取证）：同样的 DB 主数据，外加 subtimeline、genesis/meta、
+    team trust/deliveries、brief/checkpoint、`teamMessages`（含私聊）、`privateEvidence`、
+    `sessions`（可读原始 JSONL + raw 文件元数据）。创建时启用了归档、且 run 已停止时
+    返回 `200`：DB 主数据始终完整，归档部分通过 `archiveStatus: ok|partial|missing`、
+    `archiveVerified`、`missingFiles`、`truncatedFiles`、`archiveError` 说明缺失/截断。
+    运行中的 run 返回 `409`（无法同时取 DB 与归档的一致快照；默认 timeline 导出仍 200）。
+    只有创建时从未启用归档也返回 `409`。**不含 workspace 文件、附件和生成物**。
+- **完整导出的访问控制。** full 包含未脱敏交换和私有数据：默认必须启用登录并携带有效
+  会话；`fullExportAllowLoopback` 是显式的本机模式开关，带转发头的请求不会被当作
+  loopback。每次允许/拒绝都会写入该 run 的审计记录。
+
+完整导出是取证产物，不是 agent 输入：`planner.jsonl` / `<assignmentID>.jsonl` 里的内容
+永远不会进入 planner 或 worker 的上下文。
 
 ---
 
@@ -181,6 +234,8 @@ GOOS=windows GOARCH=amd64 bash scripts/build.sh
 |---|---|
 | `timelineWorkers` | 并行 worker 数 |
 | `timelineEvents` | 传给 planner 的事件窗口 |
+| `maxOutputTokens` | 单次输出上限的 runtime fallback（0=默认 32,768）；provider 的 `maxTokens` 优先 |
+| `contextWindow` | 上下文预算的 runtime fallback（0=默认 1,000,000）；provider 的 `contextWindow` 优先 |
 | `timelineAssignmentSoftSeconds` | 单 assignment 软预算（0=不设） |
 | `timelineAssignmentHardSeconds` | 单 assignment 硬超时（0=不设） |
 | `timelineRunWallSeconds` | 整个 run 的墙钟（0=不设） |
@@ -191,6 +246,13 @@ GOOS=windows GOARCH=amd64 bash scripts/build.sh
 | `streamMaxRetries` | 传输层重试次数（默认 3） |
 | `streamRetryBudgetSeconds` | 累计重试预算（默认 900） |
 | `streamAttemptMaxSeconds` | 单次 attempt 最长无进展（默认 300） |
+
+provider 级模型设置：`providers[].contextWindow`、`providers[].maxTokens`、
+`providers[].temperature`。上下文/输出为 0 时继承上面的 runtime fallback（再退到内置默认）；
+显式值校验范围：context `4096–1,000,000`、maxTokens `256–200,000`。`temperature` 范围
+0–2；`temperatureSet=true` 时显式 0 会真的发 0，否则省略该字段、使用模型默认。planner
+与所有 worker 共用同一组解析值，不再有 worker 专属的上下文夹取。手改非法配置会在启动
+（`config.Load`）直接报错，UI/API 保存返回 `400`。
 
 ---
 
@@ -210,7 +272,7 @@ GOOS=windows GOARCH=amd64 bash scripts/build.sh
 | `POST` | `/api/runs/{id}/timeline/cancel` | 停止 run / 释放认领 |
 | `POST` | `/api/runs/{id}/timeline/reopen` | 带理由重开已达成的 goal |
 | `POST` | `/api/runs/{id}/timeline/pause-batch` | 停止认领新任务，保留运行中的 worker |
-| `GET` | `/api/runs/{id}/export` | 导出 run JSON |
+| `GET` | `/api/runs/{id}/export` | 导出 run JSON（默认 `scope=timeline`，`full` 为取证包） |
 | `DELETE` | `/api/runs/{id}` | 删除 run 及其全部数据 |
 
 ---

@@ -21,6 +21,8 @@ type Anthropic struct {
 	model           string
 	maxTokens       int
 	contextWindow   int
+	temperature     float64
+	temperatureSet  bool
 	reasoningMode   string
 	reasoningEffort string
 	client          *http.Client
@@ -34,7 +36,7 @@ func NewAnthropic(c Config, client *http.Client) *Anthropic {
 	}
 	return &Anthropic{
 		id: c.ID, baseURL: c.BaseURL, apiKey: c.APIKey, model: c.Model, maxTokens: c.MaxTokens,
-		contextWindow: c.ContextWindow, reasoningMode: c.ReasoningMode, reasoningEffort: c.ReasoningEffort,
+		contextWindow: c.ContextWindow, temperature: c.Temperature, temperatureSet: c.TemperatureSet, reasoningMode: c.ReasoningMode, reasoningEffort: c.ReasoningEffort,
 		client: client, stream: c.Stream,
 	}
 }
@@ -47,6 +49,12 @@ func (p *Anthropic) OutputCap() int { return p.maxTokens }
 
 // ContextWindow returns this channel's context budget, or 0 to inherit.
 func (p *Anthropic) ContextWindow() int { return p.contextWindow }
+
+// Temperature returns the configured sampling temperature.
+func (p *Anthropic) Temperature() float64 { return p.temperature }
+
+// TemperatureSet reports whether a temperature was configured explicitly.
+func (p *Anthropic) TemperatureSet() bool { return p.temperatureSet }
 
 // Endpoint resolves the messages URL from a user-supplied base URL.
 func (p *Anthropic) Endpoint() string { return AnthropicEndpoint(p.baseURL) }
@@ -175,7 +183,7 @@ func (p *Anthropic) Chat(ctx context.Context, req Request) (Response, error) {
 	}
 	// Extended thinking samples deterministically; Anthropic rejects a custom
 	// temperature on a thinking request.
-	if req.Temperature > 0 && thinkingCfg == nil {
+	if req.TemperatureSet && thinkingCfg == nil {
 		body["temperature"] = req.Temperature
 	}
 

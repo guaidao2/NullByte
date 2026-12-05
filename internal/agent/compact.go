@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/guaidao2/nullbyte/internal/llm"
 )
@@ -40,6 +41,13 @@ func compactMessagesForce(ctx context.Context, provider llm.Provider, model stri
 }
 
 func compactMessagesWith(ctx context.Context, provider llm.Provider, model string, messages []llm.Message, window, keep int, force bool) ([]llm.Message, bool) {
+	return compactMessagesWithArchive(ctx, provider, model, messages, window, keep, force, nil, "", 0, false)
+}
+
+// compactMessagesWithArchive is the runner's compaction path: a compaction call
+// is still a model request, so an archived run records it too and the request
+// carries the same explicit temperature as the turn.
+func compactMessagesWithArchive(ctx context.Context, provider llm.Provider, model string, messages []llm.Message, window, keep int, force bool, archive Archive, source string, temperature float64, temperatureSet bool) ([]llm.Message, bool) {
 	if window <= 0 {
 		window = 1000000
 	}
@@ -61,7 +69,7 @@ func compactMessagesWith(ctx context.Context, provider llm.Provider, model strin
 		return messages, false
 	}
 
-	summary, err := summarize(ctx, provider, model, head)
+	summary, err := summarizeWith(ctx, provider, model, head, archive, source, temperature, temperatureSet)
 	if err != nil || strings.TrimSpace(summary) == "" {
 		summary = fmt.Sprintf("较早的 %d 条消息因上下文预算被截断；需要细节时请重新查询证据或黑板。", len(head))
 	}
@@ -72,13 +80,23 @@ func compactMessagesWith(ctx context.Context, provider llm.Provider, model strin
 }
 
 func summarize(ctx context.Context, provider llm.Provider, model string, messages []llm.Message) (string, error) {
+	return summarizeWith(ctx, provider, model, messages, nil, "", 0, false)
+}
+
+func summarizeWith(ctx context.Context, provider llm.Provider, model string, messages []llm.Message, archive Archive, source string, temperature float64, temperatureSet bool) (string, error) {
 	prompt := []llm.Message{
 		{Role: "user", Content: "Summarize the following conversation for continuity. Keep: decisions, confirmed facts (with evidence IDs when present), open questions, failed paths, and unfinished work. Use terse bullet points. Do not invent anything.\n\n" + renderForSummary(messages)},
 	}
-	response, err := provider.Chat(ctx, llm.Request{
+	req := llm.Request{
 		Model: model, System: "You compact a security agent's working memory. Be accurate and terse.",
 		Messages: prompt, MaxTokens: 700, DisableReasoning: true,
-	})
+		Temperature: temperature, TemperatureSet: temperatureSet,
+	}
+	started := time.Now()
+	response, err := provider.Chat(ctx, req)
+	if archive != nil {
+		archive.LLM(source, req, response, err, time.Since(started))
+	}
 	if err != nil {
 		return "", err
 	}

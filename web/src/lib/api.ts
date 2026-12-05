@@ -107,8 +107,9 @@ export const api = {
     }).then((r) => r.run),
   deleteRun: (id: string) =>
     request<{ deleted: string }>(`/api/runs/${id}`, { method: "DELETE" }),
-  exportRun: async (id: string): Promise<Blob> => {
-    const res = await fetch(`/api/runs/${id}/export`);
+  exportRun: async (id: string, scope: "timeline" | "full" = "timeline"): Promise<Blob> => {
+    const suffix = scope === "full" ? "?scope=full" : "";
+    const res = await fetch(`/api/runs/${id}/export${suffix}`);
     if (!res.ok) {
       const text = await res.text();
       let message = text;

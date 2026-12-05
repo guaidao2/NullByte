@@ -7,12 +7,15 @@ import (
 
 // Run is one conversation: a mode bound to a target, objective and scope.
 type Run struct {
-	ID            string `json:"id"`
-	ProjectID     string `json:"projectId"`
-	Title         string `json:"title"`
-	Mode          string `json:"mode"`
-	Target        string `json:"target"`
-	Objective     string `json:"objective"`
+	ID        string `json:"id"`
+	ProjectID string `json:"projectId"`
+	Title     string `json:"title"`
+	Mode      string `json:"mode"`
+	Target    string `json:"target"`
+	Objective string `json:"objective"`
+	// Acceptance overrides the goal acceptance condition; empty falls back to
+	// Objective so older callers keep their behaviour.
+	Acceptance    string `json:"acceptance,omitempty"`
 	Authorization string `json:"authorization"`
 	Scope         string `json:"scope"`
 	Status        string `json:"status"`
@@ -24,11 +27,26 @@ type Run struct {
 	Model       string `json:"model"`
 	// GoalMode nil means a legacy run with goal mode enabled. New tasks
 	// created via the API set this explicitly; the UI defaults it to off.
-	GoalMode   *bool  `json:"goalMode,omitempty"`
-	CreatedAt  string `json:"createdAt"`
-	UpdatedAt  string `json:"updatedAt"`
-	AutoTurns  int    `json:"autoTurns"`
-	LastUserAt string `json:"lastUserAt"`
+	GoalMode *bool `json:"goalMode,omitempty"`
+	// SessionArchive opts this run into the forensic raw-session archive. It is
+	// off by default: only a competition/forensics run should write raw model
+	// and tool exchanges to disk, and the archive is never read back into the
+	// agent's context.
+	SessionArchive bool `json:"sessionArchive,omitempty"`
+	// WorkspaceIsolated records whether this run was created after per-run
+	// workspaces existed. New runs are always isolated; only rows created by an
+	// older build (column default 0) may fall back to the shared workspace root.
+	// The flag is persisted so a missing directory can never be mistaken for a
+	// legacy run.
+	WorkspaceIsolated bool `json:"workspaceIsolated,omitempty"`
+	// LegacyArchive marks a run migrated from 0a781a4 whose old in-workspace
+	// `.nullbyte/sessions` archive exists. It is shown read-only and never
+	// verified/imported; the source directory is never deleted.
+	LegacyArchive bool   `json:"legacyArchive,omitempty"`
+	CreatedAt     string `json:"createdAt"`
+	UpdatedAt     string `json:"updatedAt"`
+	AutoTurns     int    `json:"autoTurns"`
+	LastUserAt    string `json:"lastUserAt"`
 }
 
 // GoalsEnabled reports whether this run is goal-driven.

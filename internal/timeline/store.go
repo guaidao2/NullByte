@@ -39,6 +39,10 @@ const (
 	EventAssignmentConcluded = "assignment_concluded"
 	EventAssignmentReleased  = "assignment_released"
 	EventRunStalled          = "run_stalled"
+	// EventArchiveError records a forensic archive write failure. It never
+	// stops the timeline itself, but the run is paused and the full export's
+	// archiveVerified becomes false.
+	EventArchiveError = "archive_error"
 	// EventGoalCandidate is a decision-only hint that a worker observed
 	// something that looks like the goal result (typically a flag). It never
 	// achieves the goal: the planner still decides.

@@ -135,7 +135,10 @@ func TestTimelineRunIdleRunBecomesStalled(t *testing.T) {
 
 func TestTimelineDefaultWorkerIsProcessWorker(t *testing.T) {
 	srv, _, _ := newTestServer(t, true)
-	worker := srv.timelineWorker(store.Run{ID: "run-process"}, nil, "", agent.AllowAll{})
+	worker, err := srv.timelineWorker(store.Run{ID: "run-process"}, nil, "", agent.AllowAll{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := worker.(*timeline.ProcessWorker); !ok {
 		t.Fatalf("default worker = %T, want *timeline.ProcessWorker", worker)
 	}

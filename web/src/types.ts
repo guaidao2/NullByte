@@ -40,6 +40,7 @@ export interface Run {
   providerId: string;
   model: string;
   goalMode?: boolean;
+  sessionArchive?: boolean;
   createdAt: string;
   updatedAt: string;
   autoTurns: number;
@@ -310,6 +311,7 @@ export interface ProviderConfig {
   reasoningEffort?: string;
   reasoningProfile?: string;
   temperature?: number;
+  temperatureSet?: boolean;
 }
 
 export interface MCPServerConfig {

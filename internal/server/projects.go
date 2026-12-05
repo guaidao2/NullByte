@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 
@@ -105,13 +106,13 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, fmt.Errorf("默认项目不能删除"))
 		return
 	}
-	runs, err := s.store.ListRunsByProject(id, 10000)
+	layouts, err := s.store.RunLayoutsByProject(id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	for _, run := range runs {
-		if s.running(run.ID) {
+	for _, layout := range layouts {
+		if s.running(layout.ID) {
 			writeErr(w, http.StatusConflict, fmt.Errorf("项目内有运行中的任务，请先停止后再删除"))
 			return
 		}
@@ -119,6 +120,19 @@ func (s *Server) handleDeleteProject(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.DeleteProject(id); err != nil {
 		writeErr(w, http.StatusBadRequest, err)
 		return
+	}
+	// The project rows are gone, so remove each run's files now; otherwise the
+	// sensitive raw archives and target artifacts would be unreachable forever.
+	// Legacy runs never get their shared workspace deleted.
+	for _, layout := range layouts {
+		if layout.WorkspaceIsolated {
+			if err := timeline.RemoveRunWorkspace(s.Config().Workspace, layout.ID); err != nil {
+				log.Printf("project %s run %s: workspace cleanup: %v", id, layout.ID, err)
+			}
+		}
+		if err := timeline.RemoveRunArchive(s.Config().DataDir, layout.ID); err != nil {
+			log.Printf("project %s run %s: archive cleanup: %v", id, layout.ID, err)
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": id})
 }
@@ -184,17 +198,42 @@ func (s *Server) createConversation(req createRunRequest) (store.Run, store.Goal
 	}
 	run, goal, err := s.store.CreateRun(store.Run{
 		ProjectID: req.ProjectID, Title: req.Title,
-		Target: req.Target, Objective: req.Objective,
+		Target: req.Target, Objective: req.Objective, Acceptance: req.Acceptance,
 		Authorization: req.Authorization, Scope: req.Scope, ProviderID: providerID, Model: modelName,
-		GoalMode: &goalMode,
+		GoalMode: &goalMode, SessionArchive: req.SessionArchive,
 	})
 	if err != nil {
 		return run, goal, err
 	}
+	// Per-run workspace isolation is the default for every new run: the run's
+	// workers get <workspace>/<runID> as their cwd and file-tool root. Old runs
+	// without that directory fall back to the shared workspace elsewhere.
+	if _, err := timeline.EnsureRunWorkspace(s.Config().Workspace, run.ID); err != nil {
+		// Do not leave a run behind that silently loses its isolation. The DB
+		// insert succeeded, so remove it before reporting the failure, and drop
+		// any partially created directory.
+		_ = s.store.DeleteRun(run.ID)
+		_ = timeline.RemoveRunWorkspace(s.Config().Workspace, run.ID)
+		_ = timeline.RemoveRunArchive(s.Config().DataDir, run.ID)
+		return store.Run{}, store.Goal{}, err
+	}
 	// Seed the timeline goal and origin for every creation path (top-level and
-	// project-scoped), so a snapshot GET never has to write.
-	if tstore, terr := s.timelineStore(); terr == nil {
-		_, _ = timeline.EnsureGoalForRun(context.Background(), tstore, run)
+	// project-scoped), so a snapshot GET never has to write. The timeline goal
+	// uses run.Acceptance (falling back to objective); its failure must not be
+	// silently ignored, otherwise the creation response and the run's actual
+	// goal could disagree.
+	tstore, terr := s.timelineStore()
+	if terr != nil {
+		_ = s.store.DeleteRun(run.ID)
+		_ = timeline.RemoveRunWorkspace(s.Config().Workspace, run.ID)
+		_ = timeline.RemoveRunArchive(s.Config().DataDir, run.ID)
+		return store.Run{}, store.Goal{}, terr
+	}
+	if _, gerr := timeline.EnsureGoalForRun(context.Background(), tstore, run); gerr != nil {
+		_ = s.store.DeleteRun(run.ID)
+		_ = timeline.RemoveRunWorkspace(s.Config().Workspace, run.ID)
+		_ = timeline.RemoveRunArchive(s.Config().DataDir, run.ID)
+		return store.Run{}, store.Goal{}, gerr
 	}
 	for _, constraint := range req.Constraints {
 		if strings.TrimSpace(constraint.Text) == "" {

@@ -86,6 +86,22 @@ func New(cfg config.Config, st *store.Store, version string) (*Server, error) {
 	// The gate is fully automatic: deny constraints plus hard blocking of
 	// destructive commands. It never creates or waits on an approval.
 	s.gate = policy.New(st, cfg)
+	// The DB copy of the archive manifest lets a full export report what was
+	// expected even when files are deleted/truncated. Startup also marks 0a781a4
+	// runs (existing per-run directory, no marker) and flags their old
+	// in-workspace archive as legacy; it is never imported or deleted.
+	if tstore, err := s.timelineStore(); err == nil {
+		timeline.SetArchiveManifestSink(func(manifest timeline.ArchiveManifest) error {
+			return tstore.SaveArchiveManifest(manifest.RunID, manifest)
+		})
+		if isolated, migrateErr := timeline.MigrateRunLayouts(st, cfg.Workspace); migrateErr != nil {
+			log.Printf("timeline: layout migration: %v", migrateErr)
+		} else if isolated > 0 {
+			log.Printf("timeline: layout migration: marked %d run(s) isolated", isolated)
+		}
+	} else {
+		log.Printf("timeline: startup store: %v", err)
+	}
 	return s, nil
 }
 
@@ -97,8 +113,8 @@ func buildProviders(cfg config.Config) map[string]llm.Provider {
 			Model: p.Model, MaxTokens: p.MaxTokens, MaxTokensField: p.MaxTokensField,
 			ContextWindow: p.ContextWindow, ReasoningMode: p.ReasoningMode,
 			ReasoningEffort: p.ReasoningEffort, ReasoningProfile: p.ReasoningProfile,
-			Temperature: p.Temperature,
-			Stream:      llm.StreamConfigFromSeconds(cfg.Runtime.StreamFirstTokenSeconds, cfg.Runtime.StreamIdleSeconds, cfg.Runtime.StreamMaxRetries, cfg.Runtime.StreamRetryBudgetSeconds, cfg.Runtime.StreamAttemptMaxSeconds),
+			Temperature: p.Temperature, TemperatureSet: p.TemperatureSet,
+			Stream: llm.StreamConfigFromSeconds(cfg.Runtime.StreamFirstTokenSeconds, cfg.Runtime.StreamIdleSeconds, cfg.Runtime.StreamMaxRetries, cfg.Runtime.StreamRetryBudgetSeconds, cfg.Runtime.StreamAttemptMaxSeconds),
 		}, nil)
 		if err != nil {
 			log.Printf("provider %s: %v", p.ID, err)
@@ -144,8 +160,8 @@ func (s *Server) providerFor(run store.Run) (llm.Provider, string, bool) {
 			Model: chosen.Model, MaxTokens: chosen.MaxTokens, MaxTokensField: chosen.MaxTokensField,
 			ContextWindow: chosen.ContextWindow, ReasoningMode: chosen.ReasoningMode,
 			ReasoningEffort: chosen.ReasoningEffort, ReasoningProfile: chosen.ReasoningProfile,
-			Temperature: chosen.Temperature,
-			Stream:      llm.StreamConfigFromSeconds(cfg.Runtime.StreamFirstTokenSeconds, cfg.Runtime.StreamIdleSeconds, cfg.Runtime.StreamMaxRetries, cfg.Runtime.StreamRetryBudgetSeconds, cfg.Runtime.StreamAttemptMaxSeconds),
+			Temperature: chosen.Temperature, TemperatureSet: chosen.TemperatureSet,
+			Stream: llm.StreamConfigFromSeconds(cfg.Runtime.StreamFirstTokenSeconds, cfg.Runtime.StreamIdleSeconds, cfg.Runtime.StreamMaxRetries, cfg.Runtime.StreamRetryBudgetSeconds, cfg.Runtime.StreamAttemptMaxSeconds),
 		}, nil)
 		if err != nil {
 			return nil, "", false

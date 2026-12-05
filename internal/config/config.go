@@ -43,6 +43,46 @@ type Provider struct {
 	// falls back to OpenAI-compatible reasoning_effort.
 	ReasoningProfile string  `json:"reasoningProfile,omitempty"`
 	Temperature      float64 `json:"temperature,omitempty"`
+	// TemperatureSet distinguishes "provider default" (false) from an explicit
+	// temperature of 0 (true). Without it, temperature 0 was indistinguishable
+	// from unset and the adapters omitted the field.
+	TemperatureSet bool `json:"temperatureSet,omitempty"`
+}
+
+// AgentSettings is the single resolved model budget shared by the planner and
+// every worker. There is exactly one resolver so the two paths cannot drift.
+type AgentSettings struct {
+	ContextWindow  int
+	MaxTokens      int
+	Temperature    float64
+	TemperatureSet bool
+}
+
+// EffectiveAgentSettings resolves provider > runtime > built-in defaults.
+// Zero on the provider means "inherit runtime"; zero on both means the default
+// (1,000,000 context / 32,768 output tokens). Temperature comes from the
+// provider channel (0 is a valid value).
+func EffectiveAgentSettings(provider Provider, runtime RuntimeConfig) AgentSettings {
+	contextWindow := provider.ContextWindow
+	if contextWindow <= 0 {
+		contextWindow = runtime.ContextWindow
+	}
+	if contextWindow <= 0 {
+		contextWindow = 1_000_000
+	}
+	maxTokens := provider.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = runtime.MaxOutputTokens
+	}
+	if maxTokens <= 0 {
+		maxTokens = 32768
+	}
+	return AgentSettings{
+		ContextWindow:  contextWindow,
+		MaxTokens:      maxTokens,
+		Temperature:    provider.Temperature,
+		TemperatureSet: provider.TemperatureSet || provider.Temperature != 0,
+	}
 }
 
 // MCPServer describes one MCP endpoint. Transport is stdio or http.
@@ -412,6 +452,11 @@ type Config struct {
 	MCP            []MCPServer   `json:"mcp"`
 	Runtime        RuntimeConfig `json:"runtime"`
 	Auth           AuthConfig    `json:"auth"`
+	// FullExportAllowLoopback is an explicit opt-in for downloading the
+	// unredacted full archive without a login session from the loopback
+	// interface. It is off by default: a local reverse proxy/tunnel also appears
+	// as loopback, so an operator must decide this deliberately.
+	FullExportAllowLoopback bool `json:"fullExportAllowLoopback,omitempty"`
 	// UIHosts is an explicit allowlist of hostnames the UI may be served
 	// under (reverse proxy / domain deployment). IP literals and localhost are
 	// always accepted; anything else is rejected to block DNS rebinding.
@@ -501,6 +546,9 @@ func Load() (Config, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		applyEnv(&cfg)
 		normalize(&cfg)
+		if err := Validate(cfg); err != nil {
+			return cfg, fmt.Errorf("invalid config defaults: %w", err)
+		}
 		if saveErr := Save(cfg); saveErr != nil {
 			return cfg, saveErr
 		}
@@ -543,6 +591,9 @@ func Load() (Config, error) {
 	}
 	normalize(&cfg)
 	applyEnv(&cfg)
+	if err := Validate(cfg); err != nil {
+		return cfg, fmt.Errorf("invalid config %s: %w", path, err)
+	}
 	if needSave {
 		_ = Save(cfg)
 	}
@@ -701,6 +752,35 @@ func Validate(cfg Config) error {
 			return fmt.Errorf("runtime.%s must not be negative", item.name)
 		}
 	}
+	if cfg.Runtime.ContextWindow < 0 || (cfg.Runtime.ContextWindow > 0 && cfg.Runtime.ContextWindow < 4096) {
+		return fmt.Errorf("runtime.contextWindow must be 0 (inherit/default) or between 4096 and 1000000")
+	}
+	if cfg.Runtime.ContextWindow > 1_000_000 {
+		return fmt.Errorf("runtime.contextWindow must be at most 1000000")
+	}
+	if cfg.Runtime.MaxOutputTokens < 0 || (cfg.Runtime.MaxOutputTokens > 0 && cfg.Runtime.MaxOutputTokens < 256) {
+		return fmt.Errorf("runtime.maxOutputTokens must be 0 (inherit/default) or between 256 and 200000")
+	}
+	if cfg.Runtime.MaxOutputTokens > 200_000 {
+		return fmt.Errorf("runtime.maxOutputTokens must be at most 200000")
+	}
+	for _, provider := range cfg.Providers {
+		if provider.ContextWindow < 0 || (provider.ContextWindow > 0 && provider.ContextWindow < 4096) {
+			return fmt.Errorf("provider %s contextWindow must be 0 (inherit) or between 4096 and 1000000", provider.ID)
+		}
+		if provider.ContextWindow > 1_000_000 {
+			return fmt.Errorf("provider %s contextWindow must be at most 1000000", provider.ID)
+		}
+		if provider.MaxTokens < 0 || (provider.MaxTokens > 0 && provider.MaxTokens < 256) {
+			return fmt.Errorf("provider %s maxTokens must be 0 (inherit) or between 256 and 200000", provider.ID)
+		}
+		if provider.MaxTokens > 200_000 {
+			return fmt.Errorf("provider %s maxTokens must be at most 200000", provider.ID)
+		}
+		if provider.Temperature < 0 || provider.Temperature > 2 {
+			return fmt.Errorf("provider %s temperature must be between 0 and 2", provider.ID)
+		}
+	}
 	// A huge retry count is almost always a typo and would lock a call into a
 	// near-infinite loop. The retry budget also bounds it, but reject the
 	// value up front so the UI, CLI and server agree on the limit.
@@ -764,9 +844,8 @@ func normalize(cfg *Config) {
 		if p.ID == "" {
 			p.ID = "p-" + shortID(len(cfg.Providers)+1)
 		}
-		if p.MaxTokens <= 0 {
-			p.MaxTokens = 32768
-		}
+		// Provider maxTokens/contextWindow keep 0 as "inherit runtime" so the
+		// unified resolver can apply provider > runtime > default.
 		p.MaxTokensField = strings.ToLower(strings.TrimSpace(p.MaxTokensField))
 		switch p.MaxTokensField {
 		case "max_tokens", "max_completion_tokens":
@@ -791,6 +870,11 @@ func normalize(cfg *Config) {
 		default:
 			p.ReasoningProfile = "auto"
 		}
+		// Older configs only carry a nonzero temperature. Treat that as an
+		// explicit setting; an explicit 0 must come with temperatureSet=true.
+		if p.Temperature != 0 {
+			p.TemperatureSet = true
+		}
 	}
 	if cfg.Runtime.MaxIterations < 0 {
 		cfg.Runtime.MaxIterations = 0
@@ -798,13 +882,19 @@ func normalize(cfg *Config) {
 	if cfg.Runtime.MaxAutoTurns < 0 {
 		cfg.Runtime.MaxAutoTurns = 0
 	}
-	if cfg.Runtime.MaxOutputTokens <= 0 {
+	// Preserve a negative value so Load/Validate can reject it instead of
+	// silently turning a typo into the default. Only 0 means "use default".
+	if cfg.Runtime.MaxOutputTokens == 0 {
 		cfg.Runtime.MaxOutputTokens = 32768
 	}
 	if cfg.Runtime.ContextMessages <= 0 {
 		cfg.Runtime.ContextMessages = 80
 	}
-	if cfg.Runtime.ContextWindow <= 0 {
+	// Note: persisted configs still normalize runtime 0 to the built-in default
+	// here for backward compatibility. EffectiveAgentSettings also treats a raw
+	// runtime 0 as "fall through to the default", so callers that bypass Load
+	// (tests, explicit structs) see the same semantics.
+	if cfg.Runtime.ContextWindow == 0 {
 		cfg.Runtime.ContextWindow = 1000000
 	}
 	if cfg.Runtime.ToolResultChars <= 0 {

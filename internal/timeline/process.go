@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +25,26 @@ const DefaultProcessTimeout = 30 * time.Minute
 // maxWorkerOutput bounds the captured stdout/stderr. A child that logs a huge
 // amount must not make the dispatcher allocate without limit.
 const maxWorkerOutput = 64 << 10
+
+// archiveIngestTimeout bounds the base drain wait after the worker exits. The
+// actual timeout scales with the bytes already ingested (and is capped) because
+// a large but healthy archive can still be in flight when the child exits.
+const (
+	archiveIngestTimeout    = 2 * time.Second
+	archiveDrainMax         = 30 * time.Second
+	archiveDrainBytesPerSec = 8 << 20
+)
+
+func archiveDrainTimeout(bytes int64) time.Duration {
+	if bytes < 0 {
+		bytes = 0
+	}
+	timeout := archiveIngestTimeout + time.Duration(bytes/archiveDrainBytesPerSec)*time.Second
+	if timeout > archiveDrainMax {
+		timeout = archiveDrainMax
+	}
+	return timeout
+}
 
 // WorkerEventsName is the child's JSONL side channel for tool observations.
 const WorkerEventsName = "tool-events.jsonl"
@@ -52,6 +73,10 @@ type WorkerTaskFile struct {
 	Workspace string `json:"workspace,omitempty"`
 	// WorkerID is the caller that claimed the assignment (audit/author only).
 	WorkerID string `json:"workerId,omitempty"`
+	// ArchiveToStdout asks the child to stream raw archive records over its
+	// stdout. There is no path the worker could delete, truncate or replace:
+	// the parent owns the read end and the authoritative file.
+	ArchiveToStdout bool `json:"archiveToStdout,omitempty"`
 	// Conclude asks the child to summarize a failed assignment without tools.
 	Conclude bool `json:"conclude,omitempty"`
 	// Failure is the parent-side error that triggered conclude.
@@ -87,6 +112,10 @@ type ProcessWorker struct {
 	Workspace string
 	// WorkerID is recorded in the task file (diagnostics only).
 	WorkerID string
+	// ArchiveDir is the server-owned archive directory this worker's records
+	// are appended to by the parent. It is deliberately not written into the
+	// task file. Empty means the run opted out: no archive is created.
+	ArchiveDir string
 
 	// Binary is the executable to start; empty uses the current process image.
 	Binary string
@@ -133,9 +162,20 @@ func (p *ProcessWorker) run(ctx context.Context, input WorkerInput, conclude boo
 	taskPath := filepath.Join(dir, WorkerTaskName)
 	resultPath := filepath.Join(dir, WorkerResultName)
 	eventsPath := filepath.Join(dir, WorkerEventsName)
+	var runArchive *SessionArchive
+	if strings.TrimSpace(p.ArchiveDir) != "" {
+		sessionArchive, archiveErr := NewSessionArchive(
+			filepath.Join(strings.TrimSpace(p.ArchiveDir), SessionArchiveFileName(input.Assignment.ID)))
+		if archiveErr != nil {
+			// A run that opted into forensics must not silently continue with a
+			// dead archive: fail the assignment instead.
+			return WorkerResult{}, fmt.Errorf("%w: prepare session archive: %v", ErrWorkerProcess, archiveErr)
+		}
+		runArchive = sessionArchive
+	}
 	task, err := json.Marshal(WorkerTaskFile{
 		ConfigPath: p.ConfigPath, DataDir: p.DataDir, Workspace: p.Workspace,
-		WorkerID: p.WorkerID, Conclude: conclude, Failure: failure,
+		WorkerID: p.WorkerID, ArchiveToStdout: runArchive != nil, Conclude: conclude, Failure: failure,
 		Observations: input.Observations,
 		EventLog:     eventsPath, Input: input,
 	})
@@ -173,11 +213,52 @@ func (p *ProcessWorker) run(ctx context.Context, input WorkerInput, conclude boo
 	output.limit = maxWorkerOutput
 	cmd.Stdout = &output
 	cmd.Stderr = &output
+	var archiveReader, archiveWriter *os.File
+	if runArchive != nil {
+		archiveReader, archiveWriter, err = os.Pipe()
+		if err != nil {
+			return WorkerResult{}, fmt.Errorf("%w: archive pipe: %v", ErrWorkerProcess, err)
+		}
+		cmd.Stdout = archiveWriter
+	}
 	started := time.Now()
 	if err := cmd.Start(); err != nil {
+		if archiveReader != nil {
+			_ = archiveReader.Close()
+		}
+		if archiveWriter != nil {
+			_ = archiveWriter.Close()
+		}
 		// Tagged like every other child-process failure so the dispatcher
 		// records assignment_failed and moves on instead of aborting the run.
 		return WorkerResult{}, fmt.Errorf("%w: start worker: %v", ErrWorkerProcess, err)
+	}
+	if archiveWriter != nil {
+		_ = archiveWriter.Close()
+	}
+	type ingestResult struct {
+		count    int64
+		complete bool
+		err      error
+	}
+	var ingestCh chan ingestResult
+	var ingestedBytes atomic.Int64
+	if runArchive != nil {
+		ingestCh = make(chan ingestResult, 1)
+		go func() {
+			count, complete, readErr := readArchivePipeTracked(archiveReader, runArchive, &ingestedBytes)
+			if readErr != nil || !complete {
+				// Unblock a child that is still writing to stdout: it gets a
+				// broken pipe instead of filling the kernel buffer forever.
+				_ = archiveReader.Close()
+			}
+			ingestCh <- ingestResult{count: count, complete: complete, err: readErr}
+		}()
+		defer func() {
+			if archiveReader != nil {
+				_ = archiveReader.Close()
+			}
+		}()
 	}
 	// Tool observations stream out of the child through a JSONL side channel;
 	// the dispatcher turns them into subtimeline rows and SSE frames. The tail
@@ -189,14 +270,57 @@ func (p *ProcessWorker) run(ctx context.Context, input WorkerInput, conclude boo
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait() }()
 	var waitErr error
+	var ingest ingestResult
+	haveIngest := false
 	select {
 	case waitErr = <-waited:
+	case ingest = <-ingestCh:
+		haveIngest = true
+		if ingest.err != nil || !ingest.complete {
+			// The archive stream failed while the child may still be running.
+			// Kill it so it cannot block on a full stdout pipe.
+			killProcessTree(cmd.Process)
+		}
+		waitErr = <-waited
 	case <-runCtx.Done():
 		// Kill the whole process tree: the worker's shell tools spawn their
 		// own children, and a timeout that only kills the direct child leaves
 		// scans running against the target after the assignment failed.
 		killProcessTree(cmd.Process)
 		waitErr = <-waited
+	}
+	if ingestCh != nil && !haveIngest {
+		select {
+		case ingest = <-ingestCh:
+			haveIngest = true
+		case <-time.After(archiveDrainTimeout(ingestedBytes.Load())):
+			// A background process can inherit the stdout fd and keep the read
+			// end open after the worker exits. Never wait forever on it; the
+			// wait scales with the bytes already ingested.
+			_ = archiveReader.Close()
+			haveIngest = true
+			ingest = ingestResult{err: fmt.Errorf("archive pipe did not drain within %s", archiveDrainTimeout(ingestedBytes.Load()))}
+		case <-runCtx.Done():
+			_ = archiveReader.Close()
+			haveIngest = true
+			ingest = ingestResult{err: fmt.Errorf("archive pipe canceled before it drained")}
+		}
+	}
+	var archiveErr error
+	if haveIngest {
+		archiveErr = ingest.err
+		if archiveErr == nil && !ingest.complete {
+			archiveErr = fmt.Errorf("archive stream ended without the completion marker after %d records", ingest.count)
+		}
+		if archiveErr != nil {
+			markArchiveIncomplete(filepath.Dir(runArchive.Path()), archiveErr.Error())
+		}
+	}
+	// A clean child must have delivered every archive record. A killed/errored
+	// child is already failing; the archive is still marked incomplete so an
+	// export cannot claim completeness.
+	if waitErr == nil && archiveErr != nil {
+		return WorkerResult{}, fmt.Errorf("%w: %v", ErrWorkerProcess, archiveErr)
 	}
 	// Only a non-nil wait error can be a timeout/cancel. If the child exited
 	// cleanly, a deadline that fires in the same instant must not discard the
@@ -351,8 +475,9 @@ func tailToolEvents(ctx context.Context, path string, emit func(ToolEvent)) func
 	}
 }
 
-// outputSuffix renders the tail of the child's combined output for an error
-// message, keeping the most recent (most relevant) lines.
+// tailWorkerArchive was replaced by readArchivePipe: archive records now travel
+// over an inherited stdout pipe, so there is no worker-writable file to tail.
+
 func outputSuffix(out string) string {
 	out = strings.TrimSpace(out)
 	if out == "" {

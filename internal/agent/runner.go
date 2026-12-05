@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/guaidao2/nullbyte/internal/llm"
 	"github.com/guaidao2/nullbyte/internal/store"
+	"github.com/guaidao2/nullbyte/internal/tool"
 )
 
 // EventToolCall is the wire form of a tool call carried on an assistant event.
@@ -92,15 +94,22 @@ type Runner struct {
 	ContextWindow int
 	CompactKeep   int
 	Sink          Sink
+	// Archive is the optional forensic raw-session sink. Nil disables it
+	// completely: no record is built and no file is opened.
+	Archive Archive
+	// ArchiveSource labels the records ("planner" or "worker"); empty falls
+	// back to the task id.
+	ArchiveSource string
 }
 
 // TurnRequest is one user-visible turn.
 type TurnRequest struct {
-	System      string
-	Messages    []llm.Message
-	MaxTokens   int
-	Temperature float64
-	Inject      func() []llm.Message
+	System         string
+	Messages       []llm.Message
+	MaxTokens      int
+	Temperature    float64
+	TemperatureSet bool
+	Inject         func() []llm.Message
 }
 
 // TurnResult summarizes a turn.
@@ -142,7 +151,7 @@ func (r *Runner) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 				msgs = append(msgs, extra...)
 			}
 		}
-		if compacted, changed := compactMessages(ctx, r.Provider, r.Model, msgs, r.ContextWindow, r.CompactKeep); changed {
+		if compacted, changed := compactMessagesWithArchive(ctx, r.Provider, r.Model, msgs, r.ContextWindow, r.CompactKeep, false, r.Archive, r.archiveSource(), req.Temperature, req.TemperatureSet); changed {
 			msgs = compacted
 			r.emit(Event{Kind: "context_compaction", Summary: "较早上下文已压缩"})
 		}
@@ -153,22 +162,32 @@ func (r *Runner) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 			}
 		}
 		llmReq := llm.Request{
-			Model:       r.Model,
-			System:      req.System,
-			Messages:    msgs,
-			Tools:       specs,
-			MaxTokens:   maxTokens,
-			Temperature: req.Temperature,
+			Model:          r.Model,
+			System:         req.System,
+			Messages:       msgs,
+			Tools:          specs,
+			MaxTokens:      maxTokens,
+			Temperature:    req.Temperature,
+			TemperatureSet: req.TemperatureSet,
 		}
 		var resp llm.Response
 		var err error
 		for attempt := 0; attempt < 2; attempt++ {
 			resp, err = r.callOnce(ctx, llmReq)
+			if r.Archive != nil {
+				detail := map[string]any{"attempt": attempt + 1}
+				if err != nil {
+					detail["error"] = err.Error()
+				} else {
+					detail["ok"] = true
+				}
+				r.Archive.Status(r.archiveSource(), "llm_attempt", detail)
+			}
 			if err == nil {
 				break
 			}
 			if attempt == 0 && isContextOverflow(err) {
-				if compacted, changed := compactMessagesForce(ctx, r.Provider, r.Model, msgs, r.ContextWindow, r.CompactKeep); changed {
+				if compacted, changed := compactMessagesWithArchive(ctx, r.Provider, r.Model, msgs, r.ContextWindow, r.CompactKeep, true, r.Archive, r.archiveSource(), req.Temperature, req.TemperatureSet); changed {
 					msgs = compacted
 					llmReq.Messages = msgs
 					r.emit(Event{Kind: "context_compaction", Summary: "模型报告上下文超限，已压缩后重试"})
@@ -249,21 +268,39 @@ func (r *Runner) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 }
 
 func (r *Runner) callOnce(ctx context.Context, req llm.Request) (llm.Response, error) {
+	started := time.Now()
+	var resp llm.Response
+	var err error
 	if streamer, ok := r.Provider.(llm.ReasoningStreamProvider); ok {
-		return streamer.ChatStreamWithReasoning(ctx, req,
+		resp, err = streamer.ChatStreamWithReasoning(ctx, req,
 			func(delta string) {
 				r.emit(Event{Kind: "assistant_delta", Detail: delta})
 			},
 			func(delta string) {
 				r.emit(Event{Kind: "assistant_reasoning_delta", Detail: delta})
 			})
-	}
-	if streamer, ok := r.Provider.(llm.StreamProvider); ok {
-		return streamer.ChatStream(ctx, req, func(delta string) {
+	} else if streamer, ok := r.Provider.(llm.StreamProvider); ok {
+		resp, err = streamer.ChatStream(ctx, req, func(delta string) {
 			r.emit(Event{Kind: "assistant_delta", Detail: delta})
 		})
+	} else {
+		resp, err = r.Provider.Chat(ctx, req)
 	}
-	return r.Provider.Chat(ctx, req)
+	if r.Archive != nil {
+		r.Archive.LLM(r.archiveSource(), req, resp, err, time.Since(started))
+	}
+	return resp, err
+}
+
+// archiveSource labels archive records; the runner's TaskID is a safe fallback.
+func (r *Runner) archiveSource() string {
+	if strings.TrimSpace(r.ArchiveSource) != "" {
+		return r.ArchiveSource
+	}
+	if strings.TrimSpace(r.TaskID) != "" {
+		return r.TaskID
+	}
+	return "agent"
 }
 
 func isContextOverflow(err error) bool {
@@ -288,17 +325,57 @@ func (r *Runner) execute(ctx context.Context, call llm.ToolCall) (string, []llm.
 		args = "{}"
 	}
 	r.emit(Event{Kind: "tool_call", Tool: call.Name, Summary: Short(args, 240), Detail: args})
+	if r.Archive != nil {
+		r.Archive.ToolCall(r.archiveSource(), call.Name, args)
+	}
+	started := time.Now()
+	// Capture the structured shell result for the archive without stealing it
+	// from the worker executor, which installs its own observer on the same
+	// context to build the subtimeline event.
+	var shell *tool.ShellResult
+	callCtx := tool.ChainShellObserver(ctx, func(result tool.ShellResult) {
+		copied := result
+		shell = &copied
+	})
+	var truncations []tool.TruncationInfo
+	callCtx = tool.ChainTruncationObserver(callCtx, func(info tool.TruncationInfo) {
+		truncations = append(truncations, info)
+	})
+	if r.Archive != nil {
+		// A forensic run keeps the full pre-truncation shell streams; the
+		// archive converts them into hash-addressed .raw files.
+		callCtx = tool.WithRawShellCapture(callCtx)
+	}
+	out, images, err := r.executeCall(callCtx, call)
+	if err != nil {
+		out = "tool error: " + err.Error()
+		images = nil
+	}
+	r.emit(Event{Kind: "tool_result", Tool: call.Name, Summary: Short(out, 240), Detail: out})
+	if r.Archive != nil {
+		if detailed, ok := r.Archive.(DetailedArchive); ok {
+			detailed.ToolResultDetailed(r.archiveSource(), call.Name, out, shell, truncations, err, time.Since(started))
+		} else {
+			r.Archive.ToolResult(r.archiveSource(), call.Name, out, shell, err, time.Since(started))
+		}
+	}
+	return out, images
+}
+
+// executeCall applies the gate and runs the executor, returning the raw error
+// so the caller can archive it verbatim.
+func (r *Runner) executeCall(ctx context.Context, call llm.ToolCall) (string, []llm.Image, error) {
 	if r.Gate != nil {
 		if r.Store == nil {
-			return "tool error: policy gate requires a store", nil
+			return "tool error: policy gate requires a store", nil, nil
 		}
 		run, err := r.Store.GetRun(r.RunID)
 		if err != nil {
-			return "tool call denied: cannot resolve run", nil
+			return "tool call denied: cannot resolve run", nil, nil
 		}
 		decision, err := r.Gate.Authorize(ctx, run, r.TaskID, call)
 		if err != nil {
-			return "tool error: " + err.Error(), nil
+			return "tool error: " + err.Error(), nil, nil
 		}
 		if !decision.Allowed {
 			reason := decision.Reason
@@ -306,26 +383,17 @@ func (r *Runner) execute(ctx context.Context, call llm.ToolCall) (string, []llm.
 				reason = "denied by policy"
 			}
 			r.emit(Event{Kind: "tool_blocked", Tool: call.Name, Summary: reason})
-			return "tool call denied: " + reason, nil
+			return "tool call denied: " + reason, nil, nil
 		}
 	}
 	if r.Executor == nil {
-		return "tool error: no executor", nil
+		return "tool error: no executor", nil, nil
 	}
-	var out string
-	var images []llm.Image
-	var err error
 	if rich, ok := r.Executor.(ImageExecutor); ok {
-		out, images, err = rich.ExecuteWithImages(ctx, call)
-	} else {
-		out, err = r.Executor.Execute(ctx, call)
+		return rich.ExecuteWithImages(ctx, call)
 	}
-	if err != nil {
-		out = "tool error: " + err.Error()
-		images = nil
-	}
-	r.emit(Event{Kind: "tool_result", Tool: call.Name, Summary: Short(out, 240), Detail: out})
-	return out, images
+	out, err := r.Executor.Execute(ctx, call)
+	return out, nil, err
 }
 
 func (r *Runner) persist(m llm.Message) store.Message {

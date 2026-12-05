@@ -10,9 +10,11 @@ export function NewRunDialog({
   onCreate: (payload: Record<string, unknown>) => Promise<void>;
 }) {
   const [objective, setObjective] = useState("");
+  const [acceptance, setAcceptance] = useState("");
   const [scope, setScope] = useState("");
   const [target, setTarget] = useState("");
   const [title, setTitle] = useState("");
+  const [sessionArchive, setSessionArchive] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -27,9 +29,11 @@ export function NewRunDialog({
       await onCreate({
         title: title.trim() || objective.trim().slice(0, 60),
         objective: objective.trim(),
+        acceptance: acceptance.trim(),
         target: start,
         scope: scope.trim(),
         goalMode: true,
+        sessionArchive,
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -69,13 +73,28 @@ export function NewRunDialog({
         />
       </Field>
       <Field
+        label="验收条件（可选）"
+        htmlFor="run-acceptance"
+        hint="goal 达成/放弃时对照的判据；留空则回退到目标本身。"
+      >
+        <textarea
+          id="run-acceptance"
+          className="textarea"
+          rows={2}
+          value={acceptance}
+          placeholder="例如：结论里给出可复核的 flag 与对应证据"
+          onChange={(event) => setAcceptance(event.target.value)}
+        />
+      </Field>
+      <Field
         label="作用域 / 起点"
         htmlFor="run-scope"
         hint="agent 从这里开始：本地目录、仓库、数据集或授权范围。它会作为时间线第一条 origin 事件写入。"
       >
-        <input
+        <textarea
           id="run-scope"
-          className="input"
+          className="textarea"
+          rows={2}
           value={scope}
           placeholder="例如：/root/Desktop/challenge 或 https://target.example"
           onChange={(event) => setScope(event.target.value)}
@@ -86,9 +105,10 @@ export function NewRunDialog({
         htmlFor="run-target"
         hint="具体对象：一个系统、URL、代码仓库或数据集。留空时使用上面的作用域。"
       >
-        <input
+        <textarea
           id="run-target"
-          className="input"
+          className="textarea"
+          rows={2}
           value={target}
           placeholder="留空则与作用域相同"
           onChange={(event) => setTarget(event.target.value)}
@@ -102,6 +122,21 @@ export function NewRunDialog({
           onChange={(event) => setTitle(event.target.value)}
         />
       </Field>
+      <label className="run-archive-option">
+        <input
+          type="checkbox"
+          checked={sessionArchive}
+          onChange={(event) => setSessionArchive(event.target.checked)}
+        />
+        <span>
+          <strong>完整会话归档（比赛 / 取证）</strong>
+          <em>
+            把 planner 与每个 worker 的完整模型请求/响应、tool 参数与原始输出写进服务器数据目录
+            <code> data/archives/&lt;runID&gt;/</code>（worker 不可见）。默认关闭；开启后不脱敏，
+            shell 完整输出另存 .raw 文件，会显著增加磁盘占用，私有消息只留在 DB 与完整导出里。
+          </em>
+        </span>
+      </label>
       {error ? <p className="form-error">{error}</p> : null}
     </Modal>
   );

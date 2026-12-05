@@ -35,6 +35,15 @@ type ShellResult struct {
 	// separated by a NUL frame so the same bytes in different streams do not
 	// collide.
 	RawSHA256 string
+	// RawStdout/RawStderr are the complete pre-truncation streams, populated
+	// only when the caller opts in through WithRawShellCapture (a forensic run).
+	// RawStdoutTruncated/RawStderrTruncated report that even the raw capture cap
+	// was exceeded, so a caller can never claim byte-complete output falsely.
+	RawStdout          []byte
+	RawStderr          []byte
+	RawCaptured        bool
+	RawStdoutTruncated bool
+	RawStderrTruncated bool
 }
 
 // Text is the model-facing rendering. It keeps the historical `exit=N` prefix
@@ -97,7 +106,11 @@ func shellTool(env Env) Spec {
 			if timeout > 1800 {
 				timeout = 1800
 			}
-			result := runShell(ctx, env.resolve(args.Cwd), args.Command, timeout)
+			dir, err := env.resolve(args.Cwd)
+			if err != nil {
+				return "", err
+			}
+			result := runShell(ctx, dir, args.Command, timeout)
 			notifyShellObserver(ctx, result)
 			return result.Text(), nil
 		},
@@ -127,6 +140,10 @@ func runShell(ctx context.Context, dir, command string, timeoutSeconds int) Shel
 	cmd.WaitDelay = 2 * time.Second
 	stdout := newStreamCapture(200_000)
 	stderr := newStreamCapture(200_000)
+	if rawShellCapture(ctx) {
+		stdout.enableRaw(maxRawStreamBytes)
+		stderr.enableRaw(maxRawStreamBytes)
+	}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	err := cmd.Run()
@@ -136,6 +153,13 @@ func runShell(ctx context.Context, dir, command string, timeoutSeconds int) Shel
 		StdoutTruncated: stdout.truncated, StderrTruncated: stderr.truncated,
 		RawSHA256:      combinedStreamHash(stdout.digest(), stderr.digest()),
 		TimeoutSeconds: timeoutSeconds,
+	}
+	if stdout.hasRaw() || stderr.hasRaw() {
+		result.RawCaptured = true
+		result.RawStdout = stdout.rawBytes()
+		result.RawStderr = stderr.rawBytes()
+		result.RawStdoutTruncated = stdout.rawWasTruncated()
+		result.RawStderrTruncated = stderr.rawWasTruncated()
 	}
 	if errors.Is(err, exec.ErrWaitDelay) {
 		// A background child exited 0 while holding inherited pipes; the
@@ -180,12 +204,47 @@ type ShellObserver func(ShellResult)
 
 type shellObserverKey struct{}
 
+type rawShellCaptureKey struct{}
+
+// maxRawStreamBytes bounds how much of one shell stream a forensic run keeps in
+// memory before it is handed to the parent. Beyond this the raw file is marked
+// truncated instead of letting a runaway command exhaust memory.
+const maxRawStreamBytes = 32 << 20
+
+// WithRawShellCapture makes runShell retain the full stdout/stderr in
+// ShellResult in addition to the normal model-facing clips. Only a forensic run
+// with an archive enables it.
+func WithRawShellCapture(ctx context.Context) context.Context {
+	return context.WithValue(ctx, rawShellCaptureKey{}, true)
+}
+
+func rawShellCapture(ctx context.Context) bool {
+	enabled, _ := ctx.Value(rawShellCaptureKey{}).(bool)
+	return enabled
+}
+
 // WithShellObserver attaches an observer to ctx. A nil observer removes it.
 func WithShellObserver(ctx context.Context, observer ShellObserver) context.Context {
 	if observer == nil {
 		return ctx
 	}
 	return context.WithValue(ctx, shellObserverKey{}, observer)
+}
+
+// ChainShellObserver adds an observer without replacing one already installed
+// by an outer layer. The runner uses it for the forensic archive while the
+// worker executor still needs its own observation; both must see the result.
+func ChainShellObserver(ctx context.Context, observer ShellObserver) context.Context {
+	if observer == nil {
+		return ctx
+	}
+	if existing, _ := ctx.Value(shellObserverKey{}).(ShellObserver); existing != nil {
+		return WithShellObserver(ctx, func(result ShellResult) {
+			existing(result)
+			observer(result)
+		})
+	}
+	return WithShellObserver(ctx, observer)
 }
 
 func notifyShellObserver(ctx context.Context, result ShellResult) {
@@ -197,6 +256,8 @@ func notifyShellObserver(ctx context.Context, result ShellResult) {
 
 // streamCapture keeps at most limit bytes while counting and hashing every
 // byte it receives. It always reports a full write so the child never blocks.
+// When rawLimit is positive it also retains up to that many raw bytes for a
+// forensic archive.
 type streamCapture struct {
 	buf       bytes.Buffer
 	limit     int
@@ -204,10 +265,20 @@ type streamCapture struct {
 	truncated bool
 	hasher    hash.Hash
 	mu        sync.Mutex
+
+	raw          bytes.Buffer
+	rawLimit     int
+	rawTruncated bool
 }
 
 func newStreamCapture(limit int) *streamCapture {
 	return &streamCapture{limit: limit, hasher: sha256.New()}
+}
+
+func (c *streamCapture) enableRaw(limit int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rawLimit = limit
 }
 
 func (c *streamCapture) Write(p []byte) (int, error) {
@@ -215,6 +286,17 @@ func (c *streamCapture) Write(p []byte) (int, error) {
 	defer c.mu.Unlock()
 	c.total += int64(len(p))
 	_, _ = c.hasher.Write(p)
+	if c.rawLimit > 0 {
+		remaining := c.rawLimit - c.raw.Len()
+		if remaining <= 0 {
+			c.rawTruncated = true
+		} else if len(p) > remaining {
+			_, _ = c.raw.Write(p[:remaining])
+			c.rawTruncated = true
+		} else {
+			_, _ = c.raw.Write(p)
+		}
+	}
 	if c.limit <= 0 {
 		c.limit = 200_000
 	}
@@ -242,6 +324,26 @@ func (c *streamCapture) digest() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return hex.EncodeToString(c.hasher.Sum(nil))
+}
+
+func (c *streamCapture) hasRaw() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rawLimit > 0
+}
+
+func (c *streamCapture) rawBytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]byte, c.raw.Len())
+	copy(out, c.raw.Bytes())
+	return out
+}
+
+func (c *streamCapture) rawWasTruncated() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rawTruncated
 }
 
 type anyArgs = []byte

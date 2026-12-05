@@ -565,6 +565,33 @@ func (s *Store) PrivateEvidenceForConsole(ctx context.Context, runID string, ids
 	return s.privateEvidenceWhere(ctx, clean(runID), "", nil, ids)
 }
 
+// AllPrivateEvidence returns every private raw observation on a run, in
+// append order, with no recipient filter. It exists for the human/forensic
+// full export only; the planner and worker read paths never call it.
+func (s *Store) AllPrivateEvidence(ctx context.Context, runID string) ([]PrivateEvidence, error) {
+	runID = clean(runID)
+	if runID == "" {
+		return nil, ErrInvalid
+	}
+	rows, err := s.st.DB.QueryContext(ctx, `SELECT id, run_id, ts, actor, assignment_id,
+		recipient, summary, body FROM timeline_private_evidence
+		WHERE run_id=? ORDER BY seq ASC`, runID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []PrivateEvidence{}
+	for rows.Next() {
+		var evidence PrivateEvidence
+		if err := rows.Scan(&evidence.ID, &evidence.RunID, &evidence.TS, &evidence.Actor,
+			&evidence.AssignmentID, &evidence.Recipient, &evidence.Summary, &evidence.Body); err != nil {
+			return nil, err
+		}
+		out = append(out, evidence)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) privateEvidenceWhere(ctx context.Context, runID, extra string, args []any, ids []string) (map[string]PrivateEvidence, error) {
 	out := map[string]PrivateEvidence{}
 	if runID == "" || len(ids) == 0 {

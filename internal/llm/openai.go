@@ -20,6 +20,8 @@ type OpenAI struct {
 	maxTokens        int
 	maxTokensField   string
 	contextWindow    int
+	temperature      float64
+	temperatureSet   bool
 	reasoningMode    string
 	reasoningEffort  string
 	reasoningProfile string
@@ -35,7 +37,7 @@ func NewOpenAI(c Config, client *http.Client) *OpenAI {
 	return &OpenAI{
 		id: c.ID, baseURL: c.BaseURL, apiKey: c.APIKey, model: c.Model,
 		maxTokens: c.MaxTokens, maxTokensField: c.MaxTokensField,
-		contextWindow: c.ContextWindow, reasoningMode: c.ReasoningMode,
+		contextWindow: c.ContextWindow, temperature: c.Temperature, temperatureSet: c.TemperatureSet, reasoningMode: c.ReasoningMode,
 		reasoningEffort: c.ReasoningEffort, reasoningProfile: c.ReasoningProfile,
 		client: client, stream: c.Stream,
 	}
@@ -49,6 +51,12 @@ func (p *OpenAI) OutputCap() int { return p.maxTokens }
 
 // ContextWindow returns this channel's context budget, or 0 to inherit.
 func (p *OpenAI) ContextWindow() int { return p.contextWindow }
+
+// Temperature returns the configured sampling temperature.
+func (p *OpenAI) Temperature() float64 { return p.temperature }
+
+// TemperatureSet reports whether a temperature was configured explicitly.
+func (p *OpenAI) TemperatureSet() bool { return p.temperatureSet }
 
 // usesDeepSeekWire reports whether this endpoint speaks DeepSeek's thinking
 // dialect. Auto-detection follows CyberStrikeAI's IsDeepSeekEndpointOrModel: the
@@ -274,7 +282,7 @@ func (p *OpenAI) Chat(ctx context.Context, req Request) (Response, error) {
 	}
 	body[openAITokenKey(model, p.maxTokensField)] = maxTokens
 	p.applyReasoning(body, model, req.DisableReasoning)
-	if req.Temperature > 0 {
+	if req.TemperatureSet {
 		body["temperature"] = req.Temperature
 	}
 

@@ -80,7 +80,7 @@ func (p *OpenAI) chatStream(ctx context.Context, req Request, onDelta, onReasoni
 		maxTokens = DefaultMaxTokens
 	}
 	body[openAITokenKey(firstNonEmpty(req.Model, p.model), p.maxTokensField)] = maxTokens
-	if req.Temperature > 0 {
+	if req.TemperatureSet {
 		body["temperature"] = req.Temperature
 	}
 	payload, err := json.Marshal(body)
@@ -312,7 +312,7 @@ func (p *Anthropic) chatStream(ctx context.Context, req Request, onDelta, onReas
 		}
 		body["tools"] = tools
 	}
-	if req.Temperature > 0 && thinkingCfg == nil {
+	if req.TemperatureSet && thinkingCfg == nil {
 		body["temperature"] = req.Temperature
 	}
 	payload, err := json.Marshal(body)

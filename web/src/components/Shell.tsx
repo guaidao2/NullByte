@@ -133,7 +133,7 @@ export function Rail({
 
 export function TopBar({
   run, goalLabel, goalTone, running, busy, busyElsewhere, elapsedSeconds, onRun, onCancel, onReopen, onRefresh,
-  onOpenRail, showRailButton, canReopen, canCancel, onRename, onExport, onDelete,
+  onOpenRail, showRailButton, canReopen, canCancel, onRename, onExportTimeline, onExportFull, onDelete,
 }: {
   run: RunSummary | null;
   goalLabel: string;
@@ -151,7 +151,8 @@ export function TopBar({
   canReopen: boolean;
   canCancel: boolean;
   onRename: () => void;
-  onExport: () => void;
+  onExportTimeline: () => void;
+  onExportFull: () => void;
   onDelete: () => void;
 }) {
   const tone = goalStateMeta[goalTone].tone;
@@ -184,8 +185,17 @@ export function TopBar({
               <button disabled={!run} onClick={() => { setMenuOpen(false); onRename(); }}>
                 <Pencil size={14} /> 重命名
               </button>
-              <button disabled={!run} onClick={() => { setMenuOpen(false); onExport(); }}>
-                <Download size={14} /> 导出 JSON
+              <button disabled={!run} onClick={() => { setMenuOpen(false); onExportTimeline(); }}>
+                <Download size={14} /> 导出主时间线
+              </button>
+              <button
+                disabled={!run || !run.sessionArchive}
+                title={run?.sessionArchive
+                  ? "DB 主数据 + 原始会话 + 作战室消息（含私聊）+ 私有证据；不含其他 workspace 文件。运行中的 run 需先停止再导出完整归档"
+                  : "该 run 未启用完整会话归档"}
+                onClick={() => { setMenuOpen(false); onExportFull(); }}
+              >
+                <Download size={14} /> 导出完整会话（比赛）
               </button>
               <button className="danger" disabled={!run} onClick={() => { setMenuOpen(false); onDelete(); }}>
                 <Trash2 size={14} /> 删除 run

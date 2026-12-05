@@ -574,21 +574,21 @@ export default function App() {
     }
   }
 
-  async function exportRun() {
+  async function exportRun(scope: "timeline" | "full" = "timeline") {
     if (!activeRunId) return;
     setActionError("");
     try {
-      const blob = await api.exportRun(activeRunId);
+      const blob = await api.exportRun(activeRunId, scope);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `nullbyte-${activeRunId}.json`;
+      anchor.download = `nullbyte-${activeRunId}${scope === "full" ? "-full" : ""}.json`;
       anchor.style.display = "none";
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 0);
-      notify("info", "已导出 Run JSON");
+      notify("info", scope === "full" ? "已导出完整会话归档" : "已导出主时间线");
     } catch (err) {
       setActionError(messageOf(err));
     }
@@ -679,7 +679,8 @@ export default function App() {
           onCancel={() => void cancelRun()}
           onReopen={() => setReopenOpen(true)}
           onRename={() => setRenameOpen(true)}
-          onExport={() => void exportRun()}
+          onExportTimeline={() => void exportRun("timeline")}
+          onExportFull={() => void exportRun("full")}
           onDelete={() => void deleteRun()}
           onRefresh={() => { if (activeRunId) void loadConsole(activeRunId); void refreshRuns(); }}
           onOpenRail={() => setRailOpen(true)}

@@ -1,6 +1,7 @@
-import { Cpu, Database, FolderTree, LogOut, Moon, Plug, Sparkles, Sun } from "lucide-react";
+import { Cpu, Database, FolderTree, Lock, LogOut, Moon, Plug, Sparkles, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AppConfig, AuthStatus, MCPStatus, ProviderConfig } from "../types";
+import { api } from "../lib/api";
 import { Btn, Mono } from "./ui";
 
 type Props = {
@@ -45,6 +46,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
     id: "default", kind: "openai", baseUrl: "", apiKey: "", model: "",
   });
   const [saving, setSaving] = useState(false);
+  const [temperatureSet, setTemperatureSet] = useState(false);
   const [saveError, setSaveError] = useState("");
   const [saved, setSaved] = useState(false);
   const [scheduler, setScheduler] = useState({
@@ -65,10 +67,19 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
   const [savingScheduler, setSavingScheduler] = useState(false);
   const [schedulerError, setSchedulerError] = useState("");
   const [schedulerSaved, setSchedulerSaved] = useState(false);
+  const [authUsername, setAuthUsername] = useState("");
+  const [authCurrent, setAuthCurrent] = useState("");
+  const [authNew, setAuthNew] = useState("");
+  const [authConfirm, setAuthConfirm] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [authSaved, setAuthSaved] = useState("");
 
   useEffect(() => {
     setDraft(provider ?? { id: "default", kind: "openai", baseUrl: "", apiKey: "", model: "" });
-  }, [provider?.id, provider?.baseUrl, provider?.apiKey, provider?.model, provider?.kind]);
+    setTemperatureSet(Boolean(provider?.temperatureSet || (provider?.temperature ?? 0) !== 0));
+  }, [provider?.id, provider?.baseUrl, provider?.apiKey, provider?.model, provider?.kind,
+    provider?.contextWindow, provider?.maxTokens, provider?.temperature, provider?.temperatureSet]);
 
   useEffect(() => {
     if (!config) return;
@@ -97,13 +108,38 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
     config?.runtime.streamAttemptMaxSeconds,
   ]);
 
+  const modelLimitsError = (() => {
+    const contextWindow = draft.contextWindow ?? 0;
+    const maxTokens = draft.maxTokens ?? 0;
+    const temperature = draft.temperature ?? 0;
+    if (contextWindow !== 0 && (contextWindow < 4096 || contextWindow > 1000000)) {
+      return "上下文窗口需为 0（继承）或 4096–1,000,000";
+    }
+    if (maxTokens !== 0 && (maxTokens < 256 || maxTokens > 200000)) {
+      return "输出上限需为 0（继承）或 256–200,000";
+    }
+    if (temperatureSet && (temperature < 0 || temperature > 2)) {
+      return "Temperature 需在 0–2";
+    }
+    return "";
+  })();
+
   async function saveProvider() {
     if (!config) return;
+    if (modelLimitsError) {
+      setSaveError(modelLimitsError);
+      return;
+    }
     setSaving(true);
     setSaveError("");
     setSaved(false);
     try {
-      const nextProvider = { ...draft, id: draft.id.trim() || "default" };
+      const nextProvider = {
+        ...draft,
+        id: draft.id.trim() || "default",
+        temperatureSet,
+        temperature: temperatureSet ? (draft.temperature ?? 0) : 0,
+      };
       const originalID = provider?.id;
       const replacesOriginal = originalID && config.providers.some((item) => item.id === originalID);
       const exists = config.providers.some((item) => item.id === nextProvider.id);
@@ -154,6 +190,29 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
     }
   }
 
+  async function saveAuth() {
+    const authEnabled = Boolean(auth?.enabled);
+    if (authNew.length < 8 || authNew !== authConfirm) return;
+    if (authEnabled && !authCurrent) return;
+    setAuthBusy(true);
+    setAuthError("");
+    setAuthSaved("");
+    try {
+      await api.setPassword(authEnabled
+        ? { username: auth?.username ?? "", currentPassword: authCurrent, newPassword: authNew }
+        : { username: authUsername.trim(), newPassword: authNew });
+      setAuthSaved(authEnabled ? "密码已修改，正在重新登录…" : "登录已启用，正在重新加载…");
+      window.location.reload();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : String(err));
+      setAuthBusy(false);
+    }
+  }
+
+  const authNewTooShort = authNew.length > 0 && authNew.length < 8;
+  const authMismatch = authConfirm.length > 0 && authNew !== authConfirm;
+  const authReady = authNew.length >= 8 && authNew === authConfirm && (!auth?.enabled || authCurrent.length > 0);
+
   return (
     <div className="page">
       <div className="page-inner">
@@ -186,7 +245,9 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
               <div><dt>模型</dt><dd><Mono>{provider?.model || "—"}</Mono></dd></div>
               <div><dt>Base URL</dt><dd className="path">{provider?.baseUrl || "—"}</dd></div>
               <div><dt>凭据</dt><dd>{provider?.apiKey ? "已配置" : "缺失"}</dd></div>
-              <div><dt>上下文窗口</dt><dd>{provider?.contextWindow ? provider.contextWindow.toLocaleString() : "—"}</dd></div>
+              <div><dt>上下文窗口</dt><dd>{provider?.contextWindow ? provider.contextWindow.toLocaleString() : config?.runtime.contextWindow ? `继承 ${config.runtime.contextWindow.toLocaleString()}` : "默认 1,000,000"}</dd></div>
+              <div><dt>输出上限</dt><dd>{provider?.maxTokens ? provider.maxTokens.toLocaleString() : config?.runtime.maxOutputTokens ? `继承 ${config.runtime.maxOutputTokens.toLocaleString()}` : "默认 32,768"}</dd></div>
+              <div><dt>Temperature</dt><dd>{provider?.temperatureSet ? provider.temperature : "默认"}</dd></div>
             </dl>
           </section>
 
@@ -222,6 +283,38 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
                   onChange={(event) => setDraft({ ...draft, model: event.target.value })} placeholder="model-id" />
               </div>
               <div className="field">
+                <label htmlFor="provider-context">上下文窗口（tokens）</label>
+                <input id="provider-context" className="input" type="number" min={0} max={1000000} step={1024}
+                  value={draft.contextWindow ?? 0}
+                  onChange={(event) => setDraft({ ...draft, contextWindow: Number(event.target.value) })} />
+                <p className="field-hint">0 = 继承 runtime；显式值 4096–1,000,000，不会被夹到更小。</p>
+              </div>
+              <div className="field">
+                <label htmlFor="provider-maxtokens">单次输出上限（tokens）</label>
+                <input id="provider-maxtokens" className="input" type="number" min={0} max={200000} step={256}
+                  value={draft.maxTokens ?? 0}
+                  onChange={(event) => setDraft({ ...draft, maxTokens: Number(event.target.value) })} />
+                <p className="field-hint">0 = 继承 runtime；显式值 256–200,000。</p>
+              </div>
+              <div className="field">
+                <label htmlFor="provider-temperature">Temperature</label>
+                <label className="field-hint" style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <input type="checkbox" checked={temperatureSet}
+                    onChange={(event) => {
+                      setTemperatureSet(event.target.checked);
+                      if (event.target.checked && draft.temperature === undefined) {
+                        setDraft({ ...draft, temperature: 0 });
+                      }
+                    }} />
+                  覆盖默认值（可显式设为 0）
+                </label>
+                <input id="provider-temperature" className="input" type="number" min={0} max={2} step={0.1}
+                  disabled={!temperatureSet}
+                  value={temperatureSet ? (draft.temperature ?? 0) : 0}
+                  onChange={(event) => setDraft({ ...draft, temperature: Number(event.target.value) })} />
+                <p className="field-hint">不勾选则省略该字段、使用模型默认；0–2，planner 与 worker 共用。</p>
+              </div>
+              <div className="field">
                 <label htmlFor="planner-read">planner 读取窗口（秒）</label>
                 <input id="planner-read" className="input" type="number" min={0}
                   value={scheduler.plannerReadSeconds}
@@ -229,11 +322,56 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
                 <p className="field-hint">planner 按需读时间线的墙钟上限；0 = 不设，仍不设步数上限。</p>
               </div>
               <div className="system-form-actions">
-                <Btn size="sm" onClick={() => void saveProvider()} busy={saving} disabled={!config}>
+                <Btn size="sm" onClick={() => void saveProvider()} busy={saving} disabled={!config || Boolean(modelLimitsError)}>
                   保存并启用
                 </Btn>
+                {modelLimitsError ? <span className="field-error">{modelLimitsError}</span> : null}
                 {saved ? <span className="system-note">已保存</span> : null}
                 {saveError ? <span className="field-error">{saveError}</span> : null}
+              </div>
+            </div>
+          </section>
+
+          <section className="system-card">
+            <header><Lock size={14} aria-hidden /><h3>访问控制</h3></header>
+            <dl>
+              <div><dt>登录</dt><dd>{auth?.enabled ? "已启用" : "未启用"}</dd></div>
+              <div><dt>用户名</dt><dd><Mono>{auth?.username || "bot"}</Mono></dd></div>
+            </dl>
+            <div className="system-form" style={{ marginTop: 12 }}>
+              {auth?.enabled ? (
+                <div className="field">
+                  <label htmlFor="auth-current">当前密码</label>
+                  <input id="auth-current" className="input" type="password" autoComplete="current-password"
+                    value={authCurrent} onChange={(event) => setAuthCurrent(event.target.value)} />
+                </div>
+              ) : (
+                <div className="field">
+                  <label htmlFor="auth-username">用户名（可选）</label>
+                  <input id="auth-username" className="input" value={authUsername}
+                    placeholder="留空默认 bot" autoComplete="username"
+                    onChange={(event) => setAuthUsername(event.target.value)} />
+                </div>
+              )}
+              <div className="field">
+                <label htmlFor="auth-new">新密码</label>
+                <input id="auth-new" className="input" type="password" autoComplete="new-password"
+                  value={authNew} onChange={(event) => setAuthNew(event.target.value)} />
+                <p className="field-hint">至少 8 位。</p>
+                {authNewTooShort ? <p className="field-error">新密码至少 8 位。</p> : null}
+              </div>
+              <div className="field">
+                <label htmlFor="auth-confirm">确认密码</label>
+                <input id="auth-confirm" className="input" type="password" autoComplete="new-password"
+                  value={authConfirm} onChange={(event) => setAuthConfirm(event.target.value)} />
+                {authMismatch ? <p className="field-error">两次输入的密码不一致。</p> : null}
+              </div>
+              <div className="system-form-actions">
+                <Btn size="sm" onClick={() => void saveAuth()} busy={authBusy} disabled={!authReady}>
+                  {auth?.enabled ? "修改密码" : "设置并启用登录"}
+                </Btn>
+                {authSaved ? <span className="system-note">{authSaved}</span> : null}
+                {authError ? <span className="field-error">{authError}</span> : null}
               </div>
             </div>
           </section>

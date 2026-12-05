@@ -20,8 +20,11 @@ export CGO_ENABLED=0
 
 GOOS="${GOOS:-linux}"
 GOARCH="${GOARCH:-amd64}"
+if [ "$GOOS" != "linux" ]; then
+  echo "release builds are Linux-only (got GOOS=$GOOS)" >&2
+  exit 1
+fi
 OUT="bin/nullbyte-${GOOS}-${GOARCH}"
-[ "$GOOS" = "windows" ] && OUT="${OUT}.exe"
 
 GOOS="$GOOS" GOARCH="$GOARCH" go build -trimpath -ldflags "-s -w" -o "$OUT" ./cmd/nullbyte
 echo "built $OUT"

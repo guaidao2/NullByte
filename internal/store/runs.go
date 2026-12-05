@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const runColumns = `id, project_id, title, mode, target, objective, authorization, scope, status, pause_reason, provider_id, model, goal_mode, auto_turns, last_user_at, created_at, updated_at`
+const runColumns = `id, project_id, title, mode, target, objective, acceptance, authorization, scope, status, pause_reason, provider_id, model, goal_mode, session_archive, workspace_isolated, legacy_archive, auto_turns, last_user_at, created_at, updated_at`
 
 // Typed pause reasons. Only PauseReasonError may be resumed automatically by an
 // inbound subagent report: a user stop must stay stopped, and a process restart
@@ -25,6 +25,9 @@ const (
 func (s *Store) CreateRun(run Run) (Run, Goal, error) {
 	if run.ID == "" {
 		run.ID = NewID("run")
+	}
+	if err := validateRunID(run.ID); err != nil {
+		return run, Goal{}, err
 	}
 	goalMode := 1
 	if run.GoalMode != nil && !*run.GoalMode {
@@ -55,20 +58,27 @@ func (s *Store) CreateRun(run Run) (Run, Goal, error) {
 	if run.Status == "" {
 		run.Status = "active"
 	}
-	_, err := s.DB.Exec(`INSERT INTO runs (`+runColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		run.ID, run.ProjectID, run.Title, run.Mode, run.Target, run.Objective, run.Authorization, run.Scope,
-		run.Status, run.PauseReason, run.ProviderID, run.Model, goalMode, 0, "", run.CreatedAt, run.UpdatedAt)
+	_, err := s.DB.Exec(`INSERT INTO runs (`+runColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		run.ID, run.ProjectID, run.Title, run.Mode, run.Target, run.Objective, run.Acceptance, run.Authorization, run.Scope,
+		run.Status, run.PauseReason, run.ProviderID, run.Model, goalMode, boolInt(run.SessionArchive), 1, 0, 0, "", run.CreatedAt, run.UpdatedAt)
 	if err != nil {
 		return run, Goal{}, fmt.Errorf("insert run: %w", err)
 	}
 	if goalMode == 0 {
 		return run, Goal{}, nil
 	}
-	goal, err := s.AddGoal(Goal{RunID: run.ID, Text: run.Objective, Acceptance: ""})
+	goal, err := s.AddGoal(Goal{RunID: run.ID, Text: run.Objective, Acceptance: goalAcceptance(run)})
 	if err != nil {
 		return run, goal, err
 	}
 	return run, goal, nil
+}
+
+func goalAcceptance(run Run) string {
+	if acceptance := strings.TrimSpace(run.Acceptance); acceptance != "" {
+		return acceptance
+	}
+	return strings.TrimSpace(run.Objective)
 }
 
 // AddGoal appends one goal to a run.
@@ -193,6 +203,124 @@ func (s *Store) ListRunsByProject(projectID string, limit int) ([]Run, error) {
 	return out, rows.Err()
 }
 
+// TimelineAssignmentIDs returns the retained assignment ids of a run. Legacy
+// archive import uses it as an allowlist so a worker-written `evil.jsonl` can
+// never be promoted into the authoritative archive.
+func (s *Store) TimelineAssignmentIDs(runID string) ([]string, error) {
+	rows, err := s.DB.Query(`SELECT id FROM timeline_assignments WHERE run_id=?`, runID)
+	if err != nil {
+		// A database that never opened the timeline store has no table yet;
+		// the allowlist is then just the planner file, never an error.
+		if strings.Contains(err.Error(), "no such table") {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// RunLayout is the minimal per-run state needed to migrate/clean filesystems.
+type RunLayout struct {
+	ID                string
+	SessionArchive    bool
+	WorkspaceIsolated bool
+}
+
+// RunLayouts returns every run's layout. Startup migration uses it to mark
+// rows created by 0a781a4 (which already had per-run directories but no
+// workspace_isolated column) as isolated and to import their legacy archive.
+func (s *Store) RunLayouts() ([]RunLayout, error) {
+	rows, err := s.DB.Query(`SELECT id, session_archive, workspace_isolated FROM runs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RunLayout{}
+	for rows.Next() {
+		var layout RunLayout
+		var sessionArchive, isolated int
+		if err := rows.Scan(&layout.ID, &sessionArchive, &isolated); err != nil {
+			return nil, err
+		}
+		layout.SessionArchive = sessionArchive != 0
+		layout.WorkspaceIsolated = isolated != 0
+		out = append(out, layout)
+	}
+	return out, rows.Err()
+}
+
+// RunLayoutsByProject returns the layout of every run in a project so deletion
+// can clean only per-run directories and never the shared legacy workspace.
+func (s *Store) RunLayoutsByProject(projectID string) ([]RunLayout, error) {
+	rows, err := s.DB.Query(`SELECT id, session_archive, workspace_isolated FROM runs WHERE project_id=?`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RunLayout{}
+	for rows.Next() {
+		var layout RunLayout
+		var sessionArchive, isolated int
+		if err := rows.Scan(&layout.ID, &sessionArchive, &isolated); err != nil {
+			return nil, err
+		}
+		layout.SessionArchive = sessionArchive != 0
+		layout.WorkspaceIsolated = isolated != 0
+		out = append(out, layout)
+	}
+	return out, rows.Err()
+}
+
+// SetRunWorkspaceIsolated persists the isolated marker after a filesystem
+// migration discovers an existing per-run directory.
+func (s *Store) SetRunWorkspaceIsolated(id string, isolated bool) error {
+	value := 0
+	if isolated {
+		value = 1
+	}
+	_, err := s.DB.Exec(`UPDATE runs SET workspace_isolated=?, updated_at=? WHERE id=?`, value, nowStr(), id)
+	return err
+}
+
+// SetRunLegacyArchive records that this run has an old in-workspace archive to
+// display read-only. It never imports the files and never deletes the source.
+func (s *Store) SetRunLegacyArchive(id string, legacy bool) error {
+	value := 0
+	if legacy {
+		value = 1
+	}
+	_, err := s.DB.Exec(`UPDATE runs SET legacy_archive=?, updated_at=? WHERE id=?`, value, nowStr(), id)
+	return err
+}
+
+// RunIDsByProject returns every run id in a project. Project deletion uses it
+// to clean all per-run directories, not just the first page of a display list.
+func (s *Store) RunIDsByProject(projectID string) ([]string, error) {
+	rows, err := s.DB.Query(`SELECT id FROM runs WHERE project_id=?`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
 // ListRuns returns recent runs, newest first.
 func (s *Store) ListRuns(limit int) ([]Run, error) {
 	if limit <= 0 || limit > 200 {
@@ -226,14 +354,17 @@ type rowScanner interface {
 
 func scanRun(row rowScanner) (Run, error) {
 	var r Run
-	var goalMode int
-	err := row.Scan(&r.ID, &r.ProjectID, &r.Title, &r.Mode, &r.Target, &r.Objective, &r.Authorization, &r.Scope,
-		&r.Status, &r.PauseReason, &r.ProviderID, &r.Model, &goalMode, &r.AutoTurns, &r.LastUserAt, &r.CreatedAt, &r.UpdatedAt)
+	var goalMode, sessionArchive, workspaceIsolated, legacyArchive int
+	err := row.Scan(&r.ID, &r.ProjectID, &r.Title, &r.Mode, &r.Target, &r.Objective, &r.Acceptance, &r.Authorization, &r.Scope,
+		&r.Status, &r.PauseReason, &r.ProviderID, &r.Model, &goalMode, &sessionArchive, &workspaceIsolated, &legacyArchive, &r.AutoTurns, &r.LastUserAt, &r.CreatedAt, &r.UpdatedAt)
 	if err != nil {
 		return r, err
 	}
 	enabled := goalMode != 0
 	r.GoalMode = &enabled
+	r.SessionArchive = sessionArchive != 0
+	r.WorkspaceIsolated = workspaceIsolated != 0
+	r.LegacyArchive = legacyArchive != 0
 	return r, nil
 }
 

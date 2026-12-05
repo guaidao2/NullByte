@@ -38,7 +38,10 @@ func readImageTool(env Env) Spec {
 		if err := decodeInto(raw, &args); err != nil {
 			return "", nil, err
 		}
-		full := env.resolve(args.Path)
+		full, err := env.resolve(args.Path)
+		if err != nil {
+			return "", nil, err
+		}
 		info, err := os.Stat(full)
 		if err != nil {
 			return "", nil, err
@@ -87,7 +90,7 @@ func readFileTool(env Env) Spec {
 			"offset": integer("1-based start line (default 1)."),
 			"limit":  integer("Maximum lines to return (default 400, max 2000)."),
 		}, "path"),
-		Fn: func(_ context.Context, raw anyArgs) (string, error) {
+		Fn: func(ctx context.Context, raw anyArgs) (string, error) {
 			var args struct {
 				Path   string `json:"path"`
 				Offset int    `json:"offset"`
@@ -96,7 +99,10 @@ func readFileTool(env Env) Spec {
 			if err := decodeInto(raw, &args); err != nil {
 				return "", err
 			}
-			full := env.resolve(args.Path)
+			full, err := env.resolve(args.Path)
+			if err != nil {
+				return "", err
+			}
 			info, err := os.Stat(full)
 			if err != nil {
 				return "", err
@@ -136,6 +142,10 @@ func readFileTool(env Env) Spec {
 			}
 			if end < len(lines) {
 				fmt.Fprintf(&b, "...(%d more lines)\n", len(lines)-end)
+				NotifyTruncation(ctx, TruncationInfo{
+					Tool: "read_file", Truncated: true, Limit: limit, Total: len(lines),
+					Reason: "window",
+				})
 			}
 			return b.String(), nil
 		},
@@ -159,11 +169,14 @@ func writeFileTool(env Env) Spec {
 			if err := decodeInto(raw, &args); err != nil {
 				return "", err
 			}
-			full := env.resolve(args.Path)
+			full, err := env.resolve(args.Path)
+			if err != nil {
+				return "", err
+			}
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 				return "", err
 			}
-			if err := os.WriteFile(full, []byte(args.Content), 0o644); err != nil {
+			if err := writeFileNoFollow(full, []byte(args.Content), 0o644); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("wrote %d bytes to %s", len(args.Content), full), nil
@@ -190,7 +203,10 @@ func editFileTool(env Env) Spec {
 			if err := decodeInto(raw, &args); err != nil {
 				return "", err
 			}
-			full := env.resolve(args.Path)
+			full, err := env.resolve(args.Path)
+			if err != nil {
+				return "", err
+			}
 			data, err := os.ReadFile(full)
 			if err != nil {
 				return "", err
@@ -203,7 +219,7 @@ func editFileTool(env Env) Spec {
 				return "", fmt.Errorf("old_string occurs %d times; add context", count)
 			}
 			updated := strings.Replace(string(data), args.OldString, args.NewString, 1)
-			if err := os.WriteFile(full, []byte(updated), 0o644); err != nil {
+			if err := writeFileNoFollow(full, []byte(updated), 0o644); err != nil {
 				return "", err
 			}
 			return fmt.Sprintf("edited %s", full), nil
@@ -220,14 +236,17 @@ func listDirTool(env Env) Spec {
 		Parameters: obj(map[string]any{
 			"path": str("Directory path."),
 		}),
-		Fn: func(_ context.Context, raw anyArgs) (string, error) {
+		Fn: func(ctx context.Context, raw anyArgs) (string, error) {
 			var args struct {
 				Path string `json:"path"`
 			}
 			if err := decodeInto(raw, &args); err != nil {
 				return "", err
 			}
-			dir := env.resolve(args.Path)
+			dir, err := env.resolve(args.Path)
+			if err != nil {
+				return "", err
+			}
 			entries, err := os.ReadDir(dir)
 			if err != nil {
 				return "", err
@@ -238,6 +257,10 @@ func listDirTool(env Env) Spec {
 			for i, entry := range entries {
 				if i >= 500 {
 					fmt.Fprintf(&b, "...(%d more)\n", len(entries)-i)
+					NotifyTruncation(ctx, TruncationInfo{
+						Tool: "list_dir", Truncated: true, Limit: 500, Total: len(entries),
+						Reason: "entry cap",
+					})
 					break
 				}
 				info, _ := entry.Info()
@@ -268,7 +291,7 @@ func grepTool(env Env) Spec {
 			"glob":       str("Optional filename glob, e.g. *.go."),
 			"maxResults": integer("Maximum matches (default 200, max 1000)."),
 		}, "pattern"),
-		Fn: func(_ context.Context, raw anyArgs) (string, error) {
+		Fn: func(ctx context.Context, raw anyArgs) (string, error) {
 			var args struct {
 				Pattern    string `json:"pattern"`
 				Path       string `json:"path"`
@@ -289,7 +312,10 @@ func grepTool(env Env) Spec {
 			if limit > 1000 {
 				limit = 1000
 			}
-			root := env.resolve(args.Path)
+			root, err := env.resolve(args.Path)
+			if err != nil {
+				return "", err
+			}
 			var b strings.Builder
 			matches := 0
 			err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -336,6 +362,11 @@ func grepTool(env Env) Spec {
 			}
 			if matches == 0 {
 				return "no matches", nil
+			}
+			if matches >= limit {
+				NotifyTruncation(ctx, TruncationInfo{
+					Tool: "grep", Truncated: true, Limit: limit, Reason: "match cap",
+				})
 			}
 			return b.String(), nil
 		},

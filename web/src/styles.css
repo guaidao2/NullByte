@@ -978,6 +978,12 @@ a { color: inherit; }
   overflow: hidden;
 }
 .modal-wide { width: min(760px, 100%); }
+/* 新建 Run 表单：更宽的桌面弹窗；窄屏回落到单列全宽，不横向溢出。 */
+.modal:has(#run-objective) {
+  width: min(960px, 92vw);
+  max-width: min(960px, 92vw);
+}
+.modal:has(#run-objective) .textarea { width: 100%; }
 .modal-head {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 16px;
   padding: 20px 22px 14px;
@@ -1163,6 +1169,22 @@ a { color: inherit; }
 .field label { font-size: 11.4px; font-weight: 550; letter-spacing: 0.02em; color: var(--ink-2); }
 .field-hint { font-size: 11.2px; color: var(--ink-4); line-height: 1.5; }
 .field-error { font-size: 11.4px; color: var(--bad); }
+
+.run-archive-option {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.run-archive-option input { margin-top: 2px; accent-color: var(--accent); }
+.run-archive-option span { display: flex; flex-direction: column; gap: 3px; }
+.run-archive-option strong { font-size: 12.2px; font-weight: 600; color: var(--ink); }
+.run-archive-option em { font-style: normal; font-size: 11.2px; line-height: 1.55; color: var(--ink-4); }
+.run-archive-option code { font-size: 10.6px; background: var(--surface); border-radius: 3px; padding: 0 3px; }
 
 .input, .textarea, .select {
   width: 100%;
@@ -1423,6 +1445,7 @@ a { color: inherit; }
   .system-contract li { grid-template-columns: 46px minmax(0, 1fr); }
   .system-contract em { grid-column: 2; }
   .modal-head, .modal-body, .modal-foot { padding-left: 16px; padding-right: 16px; }
+  .modal:has(#run-objective) { width: 100%; max-width: 100%; }
   .sheet { width: 100%; }
   .onboard { margin-top: 4vh; }
 }

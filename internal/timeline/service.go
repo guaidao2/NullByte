@@ -53,7 +53,8 @@ func EnsureGoalForRun(ctx context.Context, st *Store, run store.Run) (Goal, erro
 	if description == "" {
 		return Goal{}, fmt.Errorf("timeline: run has no goal")
 	}
-	return st.EnsureGoal(ctx, run.ID, description, run.Objective)
+	acceptance := firstNonEmpty(run.Acceptance, run.Objective)
+	return st.EnsureGoal(ctx, run.ID, description, acceptance)
 }
 
 // ensureRunOrigin records the run's starting scope once. The scope is the
