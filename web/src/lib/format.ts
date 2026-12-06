@@ -145,6 +145,24 @@ export function findingStatus(status: string) {
 // and the list use, `detail` is the long evidence only the drawer shows.
 // Older rows only have title/body, so every reader goes through these helpers.
 
+// After a goal is achieved, the main timeline only shows events up to and
+// including the latest goal_achieved marker. Data after it stays in the backend
+// and in exports; this is a display-only filter. An open/reopened goal keeps
+// the full timeline, and a goal_reopened after the latest achievement wins over
+// truncation. If the marker is absent (old API or a window that starts after
+// it), return the input unchanged.
+export function eventsUpToGoalAchieved<T extends { kind: string }>(events: T[], achieved: boolean): T[] {
+  if (!achieved) return events;
+  let lastGoal = -1;
+  let lastReopen = -1;
+  for (let i = 0; i < events.length; i++) {
+    if (events[i].kind === "goal_achieved") lastGoal = i;
+    else if (events[i].kind === "goal_reopened") lastReopen = i;
+  }
+  if (lastGoal < 0 || lastReopen > lastGoal) return events;
+  return events.slice(0, lastGoal + 1);
+}
+
 export function findingHeadline(finding: { summary?: string; title?: string; body?: string; unverified?: boolean }): string {
   const clean = (value: string) => finding.unverified ? stripUnverifiedPrefix(value) : value.trim();
   const summary = clean(finding.summary ?? "");

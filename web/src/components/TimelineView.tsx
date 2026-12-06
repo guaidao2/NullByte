@@ -8,7 +8,7 @@ import type {
   TimelineOverviewCounts, TimelineSearchResult,
 } from "../types";
 import {
-  assignmentPhase, assignmentRole, assignmentStatus, dayKey, dayLabel, eventKind, factKind, factRef,
+  assignmentPhase, assignmentRole, assignmentStatus, dayKey, dayLabel, eventKind, eventsUpToGoalAchieved, factKind, factRef,
   findingHeadline, findingKind, findingStatus, goalState, goalStateMeta, relativeTime, shortHash,
   shortTime, fullTime, truncate,
 } from "../lib/format";
@@ -644,20 +644,25 @@ export default function TimelineView({
     return map;
   }, [frontier]);
 
+  const visibleEvents = useMemo(
+    () => eventsUpToGoalAchieved(overview?.recentEvents ?? [], overview?.goal.status === "achieved"),
+    [overview],
+  );
+
   const chapters = useMemo(() => {
     const groups: { key: string; label: string; events: TimelineEvent[] }[] = [];
-    for (const event of overview?.recentEvents ?? []) {
+    for (const event of visibleEvents) {
       const key = dayKey(event.ts);
       const last = groups[groups.length - 1];
       if (last && last.key === key) last.events.push(event);
       else groups.push({ key, label: dayLabel(event.ts), events: [event] });
     }
     return groups;
-  }, [overview]);
+  }, [visibleEvents]);
 
   const recentEvidence = useMemo(
-    () => (overview?.recentEvents ?? []).filter((event) => event.kind === "evidence").slice(-5).reverse(),
-    [overview],
+    () => visibleEvents.filter((event) => event.kind === "evidence").slice(-5).reverse(),
+    [visibleEvents],
   );
 
   if (loading && !overview) {
@@ -724,7 +729,7 @@ export default function TimelineView({
               </div>
             </header>
 
-            {overview.recentEvents.length === 0 ? (
+            {visibleEvents.length === 0 ? (
               <EmptyState
                 title="时间线还是空的"
                 hint="点顶部 Run 让 kernel 规划第一个 assignment，事件会逐条追加在这里。"
@@ -756,7 +761,7 @@ export default function TimelineView({
                 ))}
                 <div className="story-end">
                   <span />
-                  <em>窗口末尾 · {overview.recentEvents.length} 条</em>
+                  <em>窗口末尾 · {visibleEvents.length} 条</em>
                   <span />
                 </div>
               </div>
