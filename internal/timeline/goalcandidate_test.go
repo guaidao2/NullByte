@@ -22,7 +22,7 @@ func (w *candidateWorker) Run(_ context.Context, input WorkerInput) (WorkerResul
 	if first {
 		return WorkerResult{Findings: []WorkerFinding{{
 			Kind: FindingResult, Title: "flag captured",
-			Body:   "response contained NSSCTF{early_stop_works}",
+			Body:   "response contained flag{early_stop_works}",
 			Target: input.Assignment.Target, Status: StatusConfirmed,
 		}}}, nil
 	}
@@ -40,6 +40,27 @@ func (w *genericResultWorker) Run(_ context.Context, input WorkerInput) (WorkerR
 		Body:    "availability stayed up for the whole defense window",
 		Target:  input.Assignment.Target, Status: StatusConfirmed,
 	}}}, nil
+}
+
+func TestCandidateFlagPatternAcceptsGenericPrefixes(t *testing.T) {
+	for _, token := range []string{
+		"flag{generic_case}",
+		"FLAG{upper_case}",
+		"flag{}",
+		"alpha{identifier_prefix}",
+		"prefix{generic_platform}",
+		"myflag{embedded_prefix_is_fine}",
+	} {
+		if !containsFlag(token) {
+			t.Fatal("token-shaped artifact must match the generic candidate pattern")
+		}
+	}
+	if containsFlag(strings.Repeat("a", 1000) + "{overlong_identifier}") {
+		t.Fatal("an identifier longer than 64 characters must not match")
+	}
+	if containsFlag("flag{" + strings.Repeat("a", 201) + "}") {
+		t.Fatal("a body longer than 200 runes must not match")
+	}
 }
 
 // A result finding is a candidate even when it has no flag-shaped text: AWD
@@ -104,7 +125,7 @@ func TestGoalCandidateSignalsWithoutAchieving(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(candidate.Summary, "NSSCTF{early_stop_works}") {
+	if !strings.Contains(candidate.Summary, "flag{early_stop_works}") {
 		t.Fatalf("candidate summary = %q", candidate.Summary)
 	}
 	var body struct {
@@ -120,7 +141,7 @@ func TestGoalCandidateSignalsWithoutAchieving(t *testing.T) {
 	// The same observed flag is appended only once.
 	if _, created, err := tl.AppendGoalCandidateIfNew(ctx, Event{
 		RunID: runID, Actor: "worker-b", Kind: EventGoalCandidate, Summary: "duplicate",
-		Body: goalCandidateBody(body.AssignmentID, body.FindingID, "NSSCTF{early_stop_works}"),
+		Body: goalCandidateBody(body.AssignmentID, body.FindingID, "flag{early_stop_works}"),
 	}); err != nil || created {
 		t.Fatalf("duplicate candidate created=%v err=%v", created, err)
 	}
@@ -128,7 +149,7 @@ func TestGoalCandidateSignalsWithoutAchieving(t *testing.T) {
 	// let a false positive consume the slot and ignore the real flag.
 	if _, created, err := tl.AppendGoalCandidateIfNew(ctx, Event{
 		RunID: runID, Actor: "worker-c", Kind: EventGoalCandidate, Summary: "real flag",
-		Body: goalCandidateBody("a2", "f2", "NSSCTF{real_flag}"),
+		Body: goalCandidateBody("a2", "f2", "flag{real_flag}"),
 	}); err != nil || !created {
 		t.Fatalf("distinct candidate created=%v err=%v", created, err)
 	}
@@ -242,7 +263,7 @@ func (w *twoFlagWorker) Run(_ context.Context, input WorkerInput) (WorkerResult,
 	w.calls++
 	flag := "flag{readme_placeholder}"
 	if w.calls > 1 {
-		flag = "NSSCTF{real_flag_after_false_positive}"
+		flag = "flag{real_flag_after_false_positive}"
 	}
 	return WorkerResult{Findings: []WorkerFinding{{
 		Kind: FindingResult, Title: "candidate " + flag,
@@ -293,7 +314,7 @@ func TestFalsePositiveDoesNotConsumeGoalCandidateSlot(t *testing.T) {
 	if err != nil || len(candidates) != 2 {
 		t.Fatalf("candidates = %+v, %v; want placeholder + real flag", candidates, err)
 	}
-	if !strings.Contains(candidates[len(candidates)-1].Summary, "NSSCTF{real_flag_after_false_positive}") {
+	if !strings.Contains(candidates[len(candidates)-1].Summary, "flag{real_flag_after_false_positive}") {
 		t.Fatalf("last candidate = %+v", candidates[len(candidates)-1])
 	}
 }

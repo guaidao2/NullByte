@@ -21,7 +21,7 @@ func (p alwaysPlanner) Plan(context.Context, PlanInput) (Plan, error) {
 // context/deadline ends it.
 func TestRunReportsStallWithoutStopping(t *testing.T) {
 	tl, runID := newTimeline(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	if _, err := tl.EnsureGoal(ctx, runID, "get flag", ""); err != nil {
 		t.Fatal(err)

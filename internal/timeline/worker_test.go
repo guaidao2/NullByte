@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -620,9 +621,13 @@ func TestWorkerServiceRunBatchStopsAfterGoalCandidate(t *testing.T) {
 		}
 	}
 	service := &WorkerService{Store: tl, Worker: &candidateWorker{}}
+	started := time.Now()
 	ran, err := service.RunBatch(ctx, runID, "batch-worker", 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed > 300*time.Millisecond {
+		t.Fatalf("candidate stop took %s, want immediate slot exit", elapsed)
 	}
 	if ran != 1 {
 		t.Fatalf("ran = %d after goal candidate, want 1", ran)
@@ -667,11 +672,273 @@ func TestWorkerServiceRunBatchStopsClaimingWhenPaused(t *testing.T) {
 	}
 	worker := &pauseAfterFirstWorker{}
 	service := &WorkerService{Store: tl, Worker: worker, StopRequested: worker.stopped}
+	started := time.Now()
 	ran, err := service.RunBatch(ctx, runID, "batch-worker", 1)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if elapsed := time.Since(started); elapsed > 300*time.Millisecond {
+		t.Fatalf("pause stop took %s, want immediate slot exit", elapsed)
+	}
 	if ran != 1 {
 		t.Fatalf("ran = %d after pause, want 1", ran)
+	}
+}
+
+// An empty batch keeps its slots alive briefly so pending work added by a
+// planner during the batch is claimed instead of waiting for a new batch.
+func TestWorkerServiceRunBatchClaimsPendingAddedAfterStart(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	worker := &fakeWorker{result: WorkerResult{
+		Evidence: []EvidenceDraft{{Target: "batch", Summary: "observed", Body: "raw"}},
+	}}
+	service := &WorkerService{Store: tl, Worker: worker}
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.RunBatch(ctx, runID, "batch-worker", 3)
+		done <- err
+	}()
+	time.Sleep(150 * time.Millisecond)
+	for i := 0; i < 2; i++ {
+		if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "batch", Objective: fmt.Sprintf("late-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("batch did not finish")
+	}
+	completed, err := tl.Assignments(ctx, runID, AssignmentDone)
+	if err != nil || len(completed) != 2 {
+		t.Fatalf("completed = %d, %v; pending work was not claimed", len(completed), err)
+	}
+}
+
+type concurrentWorker struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *concurrentWorker) Run(_ context.Context, _ WorkerInput) (WorkerResult, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	return WorkerResult{Evidence: []EvidenceDraft{{Target: "batch", Summary: "ok", Body: "raw"}}}, nil
+}
+
+func TestWorkerServiceRunBatchUsesAllSlots(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "batch", Objective: fmt.Sprintf("slot-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker := &concurrentWorker{started: make(chan struct{}), release: make(chan struct{})}
+	service := &WorkerService{Store: tl, Worker: worker}
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.RunBatch(ctx, runID, "batch-worker", 3)
+		done <- err
+	}()
+	select {
+	case <-worker.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no worker started")
+	}
+	// All three assignments must be running concurrently, not queued on one slot.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		running, err := tl.Assignments(ctx, runID, AssignmentRunning)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(running) == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("running = %d, want 3 concurrent slots", len(running))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(worker.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("batch did not finish")
+	}
+}
+
+func TestWorkerServiceRunBatchEmptyQueueReturns(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	service := &WorkerService{Store: tl, Worker: &fakeWorker{}}
+	started := time.Now()
+	ran, err := service.RunBatch(ctx, runID, "batch-worker", 3)
+	if err != nil || ran != 0 {
+		t.Fatalf("empty batch = %d, %v", ran, err)
+	}
+	if elapsed := time.Since(started); elapsed > 3*time.Second {
+		t.Fatalf("empty batch took %s, idle grace did not end it", elapsed)
+	}
+}
+
+// A slot can spend time in RunOnce without claiming (slow store/planner-adjacent
+// work). That busy window must not count as idle, and pending work inserted
+// while it runs must still be claimed by an idle sibling.
+func TestWorkerServiceRunBatchSlowNonClaimKeepsIdleWindow(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	slowStarted := make(chan struct{}, 1)
+	worker := &fakeWorker{result: WorkerResult{
+		Evidence: []EvidenceDraft{{Target: "batch", Summary: "ok", Body: "raw"}},
+	}}
+	service := &WorkerService{Store: tl, Worker: worker}
+	service.beforeClaim = func() error {
+		if calls.Add(1) == 1 {
+			slowStarted <- struct{}{}
+			time.Sleep(300 * time.Millisecond)
+			return errors.New("slow empty claim path")
+		}
+		return nil
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.RunBatch(ctx, runID, "batch-worker", 3)
+		done <- err
+	}()
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow claim path not entered")
+	}
+	if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "batch", Objective: "arrived while busy"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("batch error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("batch did not finish")
+	}
+	completed, err := tl.Assignments(ctx, runID, AssignmentDone)
+	if err != nil || len(completed) != 1 {
+		t.Fatalf("completed = %d, %v; pending inserted during busy window was missed", len(completed), err)
+	}
+}
+
+type delayedPauseWorker struct {
+	paused *atomic.Bool
+}
+
+func (w *delayedPauseWorker) Run(_ context.Context, _ WorkerInput) (WorkerResult, error) {
+	time.Sleep(150 * time.Millisecond)
+	w.paused.Store(true)
+	return WorkerResult{Evidence: []EvidenceDraft{{Target: "batch", Summary: "ok", Body: "raw"}}}, nil
+}
+
+// Idle slots must notice a pause while they are waiting for their retry timer,
+// not sleep the full 250ms.
+func TestWorkerServiceRunBatchPauseInterruptsIdleWait(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "batch", Objective: "slow"}); err != nil {
+		t.Fatal(err)
+	}
+	var paused atomic.Bool
+	worker := &delayedPauseWorker{paused: &paused}
+	service := &WorkerService{Store: tl, Worker: worker, StopRequested: paused.Load}
+	started := time.Now()
+	ran, err := service.RunBatch(ctx, runID, "batch-worker", 3)
+	if err != nil || ran != 1 {
+		t.Fatalf("batch = %d, %v", ran, err)
+	}
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("idle slots waited %s after pause, want <500ms", elapsed)
+	}
+}
+
+// Two slots can overlap non-claim calls: the slow one returns while the other
+// is still busy, and the fast one returns after it. The slow activity must
+// still restart the idle window so pending work inserted during the overlap is
+// not skipped.
+func TestWorkerServiceRunBatchSlowBusyOverlapKeepsIdleFresh(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	slowStarted := make(chan struct{})
+	slowDone := make(chan struct{})
+	var calls atomic.Int32
+	worker := &fakeWorker{result: WorkerResult{
+		Evidence: []EvidenceDraft{{Target: "batch", Summary: "ok", Body: "raw"}},
+	}}
+	service := &WorkerService{Store: tl, Worker: worker}
+	service.beforeClaim = func() error {
+		switch calls.Add(1) {
+		case 1:
+			close(slowStarted)
+			time.Sleep(600 * time.Millisecond)
+			close(slowDone)
+			return errors.New("slow non-claim")
+		case 2:
+			<-slowDone
+			time.Sleep(10 * time.Millisecond)
+			return errors.New("fast after slow")
+		default:
+			return nil
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := service.RunBatch(ctx, runID, "batch-worker", 2)
+		done <- err
+	}()
+	select {
+	case <-slowStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("slow path not entered")
+	}
+	if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "batch", Objective: "during overlap"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("batch error = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("batch did not finish")
+	}
+	completed, err := tl.Assignments(ctx, runID, AssignmentDone)
+	if err != nil || len(completed) != 1 {
+		t.Fatalf("completed = %d, %v; pending during overlapping busy was missed", len(completed), err)
 	}
 }

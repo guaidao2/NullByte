@@ -19,7 +19,7 @@ import (
 	"github.com/guaidao2/nullbyte/internal/timeline"
 )
 
-const version = "0.2.1"
+const version = "0.2.2"
 
 func main() {
 	if len(os.Args) > 1 {

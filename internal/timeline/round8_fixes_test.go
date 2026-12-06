@@ -49,7 +49,7 @@ func TestUnverifiedFindingMarkedOnEveryReadPath(t *testing.T) {
 		"evidence":[],
 		"findings":[
 			{"kind":"asset","title":"nginx banner flag{FAKE_IN_TITLE}","summary":"goal flag{FAKE_IN_SUMMARY}","detail":"flag{FAKE_IN_DETAIL}","factKind":"flag","data":{"flag":"flag{FAKE_IN_DATA}"}},
-			{"kind":"lead","title":"admin path","summary":"maybe flag{FAKE_IN_LEAD}","detail":"NSSCTF{FAKE_IN_LEAD_DETAIL}"}
+			{"kind":"lead","title":"admin path","summary":"maybe flag{FAKE_IN_LEAD}","detail":"alpha{FAKE_IN_LEAD_DETAIL}"}
 		],
 		"note":"inventory only","done":false
 	}`}}}

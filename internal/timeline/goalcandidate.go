@@ -164,11 +164,10 @@ func rawTextSHA256(text string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// candidateFlagPattern recognises the two flag shapes the engine treats as a
-// possible goal result. It is deliberately conservative: a candidate only wakes
-// the planner, it never achieves the goal. The broader human-verification
-// pattern lives in flags.go.
-var candidateFlagPattern = regexp.MustCompile(`(?i)(?:nssctf|flag)\{[^}\s]{1,200}\}`)
+// candidateFlagPattern recognises a generic identifier{...} token shape. It is
+// deliberately conservative: a candidate only wakes the planner, it never
+// achieves the goal. The broader human-verification pattern lives in flags.go.
+var candidateFlagPattern = regexp.MustCompile(`(?i)\b[a-z0-9_]{1,64}\{[^}\s]{0,200}\}`)
 
 func flagsIn(text string) []string {
 	return candidateFlagPattern.FindAllString(text, -1)

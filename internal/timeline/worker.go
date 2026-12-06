@@ -156,6 +156,9 @@ type WorkerService struct {
 	// before every claim so a pause that lands during a planner call stops the
 	// next batch from claiming work.
 	StopRequested func() bool
+	// beforeClaim is a test seam for a slow non-claiming RunOnce. Production
+	// leaves it nil.
+	beforeClaim func() error
 }
 
 // batchState lets one worker's goal candidate stop the rest of the batch from
@@ -454,6 +457,20 @@ func (e *BatchFailureError) Unwrap() error {
 	return e.Err
 }
 
+// Slots poll briefly when the queue is momentarily empty. The whole batch ends
+// only after every slot has been idle with no running assignment for the grace
+// period, so a planner that adds pending work while a sibling is still running
+// does not leave dead slots behind.
+const (
+	batchSlotRetryInterval = 250 * time.Millisecond
+	batchStopPollInterval  = 50 * time.Millisecond
+	batchIdleGrace         = 1200 * time.Millisecond
+	// A RunOnce that takes at least this long without claiming is treated as
+	// real busy work: it restarts the idle window instead of being counted as
+	// idle. Fast empty polls keep the existing window so the batch can end.
+	batchSlowClaimThreshold = 100 * time.Millisecond
+)
+
 func (s *WorkerService) RunBatch(ctx context.Context, runID, workerID string, workers int) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -465,9 +482,15 @@ func (s *WorkerService) RunBatch(ctx context.Context, runID, workerID string, wo
 	var mu sync.Mutex
 	ran := 0
 	succeeded := 0
+	busy := 0
+	slowBusy := false
+	var idleSince time.Time
 	var firstErr error
 	state := &batchState{}
 	batchCtx := withBatchState(ctx, state)
+	stopRequested := func() bool {
+		return s.StopRequested != nil && s.StopRequested()
+	}
 	for i := 0; i < workers; i++ {
 		if state.Stopped() {
 			break
@@ -482,11 +505,39 @@ func (s *WorkerService) RunBatch(ctx context.Context, runID, workerID string, wo
 				if batchCtx.Err() != nil || state.Stopped() {
 					return
 				}
-				if s.StopRequested != nil && s.StopRequested() {
+				if stopRequested() {
 					return
 				}
-				did, err := s.RunOnce(batchCtx, runID, slotWorkerID)
 				mu.Lock()
+				busy++
+				mu.Unlock()
+				callStart := time.Now()
+				did, err := s.RunOnce(batchCtx, runID, slotWorkerID)
+				callDuration := time.Since(callStart)
+				mu.Lock()
+				busy--
+				if did {
+					// Any claim is activity: restart the whole-batch idle clock.
+					idleSince = time.Time{}
+					slowBusy = false
+				} else {
+					if callDuration >= batchSlowClaimThreshold {
+						// Remember slow non-claim work even while another slot is
+						// busy; it must restart the grace window once all busy
+						// slots drain, or the old pre-busy idle time leaks in.
+						slowBusy = true
+					}
+					if busy == 0 {
+						if slowBusy {
+							idleSince = time.Now()
+							slowBusy = false
+						} else if idleSince.IsZero() {
+							// The last busy slot just became idle; start a fresh
+							// window now that the whole batch is empty.
+							idleSince = time.Now()
+						}
+					}
+				}
 				if did {
 					ran++
 				}
@@ -497,15 +548,50 @@ func (s *WorkerService) RunBatch(ctx context.Context, runID, workerID string, wo
 				} else if did {
 					succeeded++
 				}
+				idle := !did && busy == 0
+				if idle && idleSince.IsZero() {
+					idleSince = time.Now()
+				}
+				idleExpired := idle && !idleSince.IsZero() && time.Since(idleSince) >= batchIdleGrace
 				mu.Unlock()
-				if !did {
+				if did {
+					if err != nil {
+						// The assignment is already marked failed. Keep the slot
+						// available for other claimable work.
+						continue
+					}
+					continue
+				}
+				if idleExpired {
 					return
 				}
-				if err != nil {
-					// The assignment is already marked failed. Keep the slot
-					// available for other claimable work; Run() decides whether
-					// consecutive all-failed batches should end the run.
-					continue
+				// A sibling's candidate or a commander pause may already have
+				// landed while this slot was empty; leave immediately.
+				if state.Stopped() || stopRequested() {
+					return
+				}
+				// Queue is momentarily empty. Stay alive for a new plan's pending
+				// work instead of killing this slot for the rest of the batch.
+				// Poll for stop/pause so it never waits the full retry interval.
+				retry := time.NewTimer(batchSlotRetryInterval)
+				stopPoll := time.NewTicker(batchStopPollInterval)
+			wait:
+				for {
+					select {
+					case <-batchCtx.Done():
+						retry.Stop()
+						stopPoll.Stop()
+						return
+					case <-stopPoll.C:
+						if state.Stopped() || stopRequested() {
+							retry.Stop()
+							stopPoll.Stop()
+							return
+						}
+					case <-retry.C:
+						stopPoll.Stop()
+						break wait
+					}
 				}
 			}
 		}(i)
@@ -554,6 +640,11 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 		// The commander paused the batch while this slot was waiting for a
 		// planner call. Do not claim new work.
 		return false, nil
+	}
+	if s.beforeClaim != nil {
+		if err := s.beforeClaim(); err != nil {
+			return false, err
+		}
 	}
 	assignment, ok, err := s.Store.ClaimAssignment(ctx, runID, workerID)
 	if err != nil {

@@ -35,7 +35,7 @@ func TestConcludeAssetFlagIsNotCaptured(t *testing.T) {
 		"evidence":[],
 		"findings":[
 			{"kind":"asset","title":"stack + goal flag","summary":"nginx; goal flag{FORGED_BY_CONCLUDE}","factKind":"flag","data":{"flag":"flag{FORGED_BY_CONCLUDE}"}},
-			{"kind":"lead","title":"next","summary":"maybe NSSCTF{FORGED_LEAD} in admin"}
+			{"kind":"lead","title":"next","summary":"maybe alpha{FORGED_LEAD} in admin"}
 		],
 		"note":"inventory only","done":false
 	}`}}}
