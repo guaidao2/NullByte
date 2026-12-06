@@ -523,7 +523,7 @@ export default function App() {
     const id = activeRunId;
     await api.timelineHint(id, text);
     await loadConsole(id);
-    notify("info", "提示已写入时间线，下一次 planner/worker 会读到");
+    notify("info", "提示已写入时间线，并唤醒 planner；运行中的 worker 下一轮读取");
   }
 
   async function reopenGoal(reason: string) {

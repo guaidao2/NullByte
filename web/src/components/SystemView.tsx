@@ -36,7 +36,7 @@ const endpoints = [
   { method: "POST", path: "/api/runs/{id}/timeline/pause-batch", note: "指挥官暂停批次：停止认领新 assignment，不杀正在跑的 worker" },
   { method: "GET", path: "/api/runs/{id}/subtimeline/{assignmentId}", note: "按 assignment 拉取独立工具控制台；每 assignment 保留 200 条，返回 total/truncated" },
   { method: "POST", path: "/api/runs/{id}/timeline/reopen", note: "把已达成的目标退回进行中，并把理由作为纠错记录追加进时间线" },
-  { method: "POST", path: "/api/runs/{id}/timeline/hint", note: "写入一条人工提示：只影响方向、不作为证据，planner/worker 下一轮读取" },
+  { method: "POST", path: "/api/runs/{id}/timeline/hint", note: "写入一条人工提示：只影响方向、不作为证据，立即唤醒 planner，并投递到运行中 worker 的下一轮 inbox" },
 ];
 
 export default function SystemView({ health, config, mcp, auth, theme, onTheme, onLogout, onSave }: Props) {

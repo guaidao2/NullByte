@@ -164,7 +164,7 @@ function HintComposer({ onAddHint }: { onAddHint: (text: string) => Promise<void
     <section className="hint-composer">
       <div className="hint-copy">
         <strong>人工提示</strong>
-        <span>只影响方向，不作为证据；下一次 planner/worker 运行会读到。</span>
+        <span>只影响方向，不作为证据；会唤醒 planner，并投递到运行中 worker 的下一轮 inbox。</span>
       </div>
       <div className="hint-row">
         <input
