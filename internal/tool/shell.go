@@ -138,6 +138,11 @@ func runShell(ctx context.Context, dir, command string, timeoutSeconds int) Shel
 	}
 	cmd.Dir = dir
 	cmd.WaitDelay = 2 * time.Second
+	// CommandContext's default Cancel only kills the direct shell. Replace it
+	// with a process-group/tree cancellation so stopped or forked children
+	// cannot outlive a timeout. Normal exit never invokes Cancel.
+	configureShellCommand(cmd)
+	cmd.Cancel = func() error { return cancelShellTree(cmd) }
 	stdout := newStreamCapture(200_000)
 	stderr := newStreamCapture(200_000)
 	if rawShellCapture(ctx) {
@@ -161,19 +166,23 @@ func runShell(ctx context.Context, dir, command string, timeoutSeconds int) Shel
 		result.RawStdoutTruncated = stdout.rawWasTruncated()
 		result.RawStderrTruncated = stderr.rawWasTruncated()
 	}
-	if errors.Is(err, exec.ErrWaitDelay) {
+	contextErr := runCtx.Err()
+	if errors.Is(err, exec.ErrWaitDelay) && contextErr == nil {
 		// A background child exited 0 while holding inherited pipes; the
-		// command itself succeeded.
+		// command itself succeeded. Never mask ErrWaitDelay after a
+		// timeout/cancel: that path must stay a failure.
 		err = nil
 	}
 	if err != nil {
 		var exitErr *exec.ExitError
 		switch {
-		case errors.As(err, &exitErr):
-			result.Exit = exitErr.ExitCode()
-		case runCtx.Err() == context.DeadlineExceeded:
+		case errors.Is(contextErr, context.DeadlineExceeded):
+			// The context killed the tree; even if Wait reports ErrWaitDelay
+			// or a signal exit, this is a timeout for the caller.
 			result.Exit = -1
 			result.TimedOut = true
+		case errors.As(err, &exitErr):
+			result.Exit = exitErr.ExitCode()
 		default:
 			result.Exit = -1
 			if result.Stderr != "" && !strings.HasSuffix(result.Stderr, "\n") {
