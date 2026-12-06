@@ -53,6 +53,9 @@ type Server struct {
 	// commander stop the batch from claiming new work without cancelling the
 	// workers already in flight.
 	batchStops sync.Map
+	// timelineRuns maps a running run ID to its Service, so the hint endpoint
+	// can wake the planner without cancelling the worker batch.
+	timelineRuns sync.Map
 	// plannerFactory/workerFactory let tests inject a deterministic planner and
 	// worker. Nil falls back to the real LLM-backed implementation.
 	plannerFactory func(run store.Run, provider llm.Provider, model string) timeline.Planner

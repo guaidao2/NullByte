@@ -267,6 +267,10 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cfg := s.Config()
 		if !cfg.Auth.Enabled {
+			// Known boundary: with authentication disabled, any process running
+			// as the same OS user (including a worker's shell) can call the
+			// local HTTP API. Hint creation relies on the dashboard being the
+			// operator; full same-user isolation is out of scope here.
 			next.ServeHTTP(w, r)
 			return
 		}

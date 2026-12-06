@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -425,6 +427,25 @@ If this path produced nothing, still write one negative finding titled "此路�
 TEAM (when team_post is available): publish a short signal as soon as you find something another member can use mid-run — a credential, a cross-branch bridge, a working attack payload (intelKind attack_vector, exploitableOnPeer true), or that this path is dead. Include the raw log line/payload/path in the raw field: a broadcast raw becomes public evidence, while audience:"private" raw is stored only for the recipient and never reaches the planner or other workers. The interpretation can be refuted later without erasing the observation. A chat claim is not a finding: restate it with raw evidence in task_result.
 Never attempt to log in to or submit to a scoring platform. Put captured flags verbatim into the result so the human can verify them.`
 
+// workspaceSystemPrompt renders the worker's isolated-directory hint. An empty
+// workspace contributes nothing; relative paths and the shell cwd already
+// resolve to that directory when it is set.
+func workspaceSystemPrompt(workspace string) string {
+	workspace = strings.TrimSpace(workspace)
+	if workspace == "" {
+		return ""
+	}
+	workspace = filepath.Clean(workspace)
+	if abs, err := filepath.Abs(workspace); err == nil {
+		workspace = abs
+	}
+	return "\n\n## Workspace\n" +
+		"Your isolated working directory is: " + strconv.Quote(workspace) + "\n" +
+		"All relative paths and the shell's default cwd resolve here. Prefer creating scripts/files here; " +
+		"if a step truly needs another path, use an explicit absolute path instead of assuming."
+}
+
+// Run executes one assignment's model/tool loop.
 func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (result WorkerResult, err error) {
 	started := time.Now()
 	defer func() {
@@ -539,6 +560,7 @@ func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (result Worker
 	if extra := strings.TrimSpace(w.Context); extra != "" {
 		system += "\n\n" + extra
 	}
+	system += workspaceSystemPrompt(w.Config.Workspace)
 	turn, err := runner.Run(ctx, agent.TurnRequest{
 		System:      system,
 		Messages:    []llm.Message{{Role: "user", Content: workerInputText(input)}},

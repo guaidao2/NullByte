@@ -277,7 +277,7 @@ func (s *teamSession) handlePost(ctx context.Context, line []byte) {
 			event, evidenceErr := s.store.Append(ctx, Event{
 				RunID: s.channel.RunID, Actor: s.channel.WorkerID, Kind: EventEvidence,
 				AssignmentID: s.channel.AssignmentID,
-				Target: "", Summary: "team_post raw observation", Body: post.Raw,
+				Target:       "", Summary: "team_post raw observation", Body: post.Raw,
 			})
 			if evidenceErr != nil {
 				s.note("team_post rejected: raw evidence write failed: " + evidenceErr.Error())
@@ -356,7 +356,21 @@ func (s *teamSession) deliver(ctx context.Context) {
 	for _, message := range privates {
 		s.pushInbox(ctx, message, trust)
 	}
-	selected, rest := SelectBroadcasts(s.pendingBroadcast, s.cfg.BroadcastBudget, trust)
+	// Human hints bypass the broadcast budget: they are operator guidance and
+	// must reach every active session in the next inbox window. Regular
+	// broadcasts still compete for slots through attention scoring.
+	var hints, broadcasts []Message
+	for _, message := range s.pendingBroadcast {
+		if message.Kind == TeamPostHint {
+			hints = append(hints, message)
+			continue
+		}
+		broadcasts = append(broadcasts, message)
+	}
+	for _, message := range hints {
+		s.pushInbox(ctx, message, trust)
+	}
+	selected, rest := SelectBroadcasts(broadcasts, s.cfg.BroadcastBudget, trust)
 	s.pendingBroadcast = rest
 	for _, message := range selected {
 		s.pushInbox(ctx, message, trust)
@@ -567,8 +581,7 @@ func (c *teamClient) drainInbox() []llm.Message {
 	}
 	chunk = chunk[:lastNewline+1]
 	c.offset += int64(len(chunk))
-	var b strings.Builder
-	count := 0
+	var hints, others []InboxEntry
 	for _, raw := range bytes.Split(chunk, []byte{'\n'}) {
 		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
@@ -578,16 +591,25 @@ func (c *teamClient) drainInbox() []llm.Message {
 		if err := json.Unmarshal(line, &entry); err != nil {
 			continue
 		}
-		if count == 0 {
-			b.WriteString("## Team inbox (new since your last turn)\n")
+		if entry.Kind == TeamPostHint {
+			hints = append(hints, entry)
+		} else {
+			others = append(others, entry)
 		}
-		count++
-		if count > 20 {
-			break
-		}
+	}
+	if len(hints) == 0 && len(others) == 0 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString("## Team inbox (new since your last turn)\n")
+	render := func(entry InboxEntry) {
 		switch entry.Kind {
 		case "system":
 			b.WriteString("- system: " + clipText(entry.Text, 300) + "\n")
+		case TeamPostHint:
+			guidance := strings.TrimPrefix(entry.Text, HintBroadcastPrefix)
+			b.WriteString("- [human/hint] human guidance, not evidence. " +
+				clipText(guidance, hardMaxTeamPostRunes) + "\n")
 		default:
 			intel := ""
 			if entry.IntelKind != "" {
@@ -607,8 +629,18 @@ func (c *teamClient) drainInbox() []llm.Message {
 			}
 		}
 	}
-	if count == 0 {
-		return nil
+	// Hints are operator guidance and are never dropped by the 20-entry display
+	// cap or by ordinary mail that arrived earlier in the same window.
+	for _, entry := range hints {
+		render(entry)
+	}
+	shown := 0
+	for _, entry := range others {
+		if shown >= 20 {
+			break
+		}
+		shown++
+		render(entry)
 	}
 	b.WriteString("Use these as leads only, not as evidence. A claim becomes a finding only when you restate it with raw evidence in task_result.\n")
 	return []llm.Message{{Role: "user", Content: b.String()}}

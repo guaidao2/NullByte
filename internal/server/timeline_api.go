@@ -282,6 +282,8 @@ func (s *Server) handleTimelineRun(w http.ResponseWriter, r *http.Request) {
 
 	s.runs.begin(run.ID)
 	defer s.runs.end(run.ID)
+	s.timelineRuns.Store(run.ID, service)
+	defer s.timelineRuns.Delete(run.ID)
 	plans, ran, err := service.Run(runCtx, run.ID, "api-worker")
 	if plannerArchive != nil {
 		if sessionArchive, ok := plannerArchive.(*timeline.SessionArchive); ok && sessionArchive.Err() != nil {
@@ -369,7 +371,7 @@ func (s *Server) handleTimelineHint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err)
 		return
 	}
-	text := strings.TrimSpace(req.Text)
+	text := timeline.CleanInlineText(req.Text)
 	if text == "" {
 		writeErr(w, http.StatusBadRequest, errors.New("hint text is required"))
 		return
@@ -397,7 +399,32 @@ func (s *Server) handleTimelineHint(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"finding": finding})
+	// Push the same guidance into the live team channel so a worker that is
+	// already running sees it on its next inbox drain, not only the next
+	// assignment. The finding above remains the durable copy.
+	message, broadcastErr := tstore.PostMessage(r.Context(), timeline.Message{
+		RunID: run.ID, Actor: "human", Kind: timeline.TeamPostHint,
+		Visibility: timeline.VisibilityBroadcast,
+		Text:       timeline.HintBroadcastText(text),
+	})
+	if broadcastErr != nil {
+		log.Printf("timeline: broadcast hint for run %s: %v", run.ID, broadcastErr)
+	}
+	// Wake a running scheduler so the planner re-reads this hint immediately.
+	// Only the planner is scheduled here; in-flight workers are untouched and
+	// new assignments wait for the next claim round.
+	if active, ok := s.timelineRuns.Load(run.ID); ok {
+		if service, ok := active.(*timeline.Service); ok {
+			service.Wake(run.ID)
+		}
+	}
+	payload := map[string]any{"finding": finding}
+	if broadcastErr == nil {
+		payload["message"] = message
+	} else {
+		payload["broadcastError"] = broadcastErr.Error()
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (s *Server) handleTimelineCancel(w http.ResponseWriter, r *http.Request) {

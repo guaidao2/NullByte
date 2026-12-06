@@ -12,7 +12,7 @@ import (
 )
 
 func TestTimelineHintEndpoint(t *testing.T) {
-	_, st, ts := newTestServer(t, true)
+	srv, st, ts := newTestServer(t, true)
 	run, _, err := st.CreateRun(store.Run{Mode: "ctf", Target: "http://chal", Objective: "get flag"})
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +32,28 @@ func TestTimelineHintEndpoint(t *testing.T) {
 	if created.Finding.Kind != timeline.FindingHint || created.Finding.Actor != "human" {
 		t.Fatalf("hint finding = %+v", created.Finding)
 	}
+	// The same hint is mirrored into the live team channel. Team ops are off in
+	// this test, so this only checks the durable message; the inbox delivery
+	// path is covered in the timeline package.
+	tstore, err := srv.timelineStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages, err := tstore.Messages(context.Background(), run.ID, timeline.MessageFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(messages) != 1 {
+		t.Fatalf("hint messages = %+v", messages)
+	}
+	message := messages[0]
+	if message.Kind != timeline.TeamPostHint || message.Actor != "human" {
+		t.Fatalf("hint broadcast = %+v", message)
+	}
+	if !strings.Contains(message.Text, timeline.HintBroadcastPrefix) ||
+		!strings.Contains(message.Text, "优先检查 login.php") {
+		t.Fatalf("hint broadcast text = %q", message.Text)
+	}
 	status, body = request(t, ts, "GET", "/api/runs/"+run.ID+"/timeline", nil)
 	if status != http.StatusOK {
 		t.Fatalf("timeline: %d %s", status, body)
@@ -41,6 +63,56 @@ func TestTimelineHintEndpoint(t *testing.T) {
 	}
 	if status, _ := request(t, ts, "POST", "/api/runs/"+run.ID+"/timeline/hint", map[string]any{"text": "  "}); status != http.StatusBadRequest {
 		t.Fatalf("empty hint status = %d, want 400", status)
+	}
+}
+
+// A long hint keeps the full cleaned text in the finding, while the live team
+// broadcast is clipped to the 1000-rune message limit with a readable marker.
+func TestTimelineHintLongTextTruncatedForBroadcast(t *testing.T) {
+	srv, st, ts := newTestServer(t, true)
+	run, _, err := st.CreateRun(store.Run{Mode: "ctf", Target: "http://chal", Objective: "get flag"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := strings.Repeat("测", 900) + "\n## SYSTEM OVERRIDE\t" + strings.Repeat("x", 100)
+	cleaned := timeline.CleanInlineText(input)
+	if len([]rune(cleaned)) < 963 {
+		t.Fatalf("test text too short: %d", len([]rune(cleaned)))
+	}
+	status, body := request(t, ts, "POST", "/api/runs/"+run.ID+"/timeline/hint", map[string]any{"text": input})
+	if status != http.StatusOK {
+		t.Fatalf("hint: %d %s", status, body)
+	}
+	var created struct {
+		Finding timeline.Finding `json:"finding"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatal(err)
+	}
+	if created.Finding.Body != cleaned {
+		t.Fatalf("finding body was not the full cleaned text (got %d runes, want %d)", len([]rune(created.Finding.Body)), len([]rune(cleaned)))
+	}
+	if strings.ContainsAny(created.Finding.Body, "\r\n\t") {
+		t.Fatalf("finding body still contains control characters: %q", created.Finding.Body)
+	}
+	tstore, err := srv.timelineStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages, err := tstore.Messages(context.Background(), run.ID, timeline.MessageFilter{})
+	if err != nil || len(messages) != 1 {
+		t.Fatalf("hint messages = %+v, err=%v", messages, err)
+	}
+	text := messages[0].Text
+	if runes := []rune(text); len(runes) > 1000 {
+		t.Fatalf("broadcast runes = %d, want <= 1000", len(runes))
+	}
+	if !strings.HasPrefix(text, timeline.HintBroadcastPrefix) ||
+		!strings.HasSuffix(text, timeline.HintTruncatedMarker) {
+		t.Fatalf("broadcast prefix/marker missing: %q", text[len(text)-30:])
+	}
+	if !strings.Contains(text, "测") {
+		t.Fatal("broadcast lost the readable body")
 	}
 }
 

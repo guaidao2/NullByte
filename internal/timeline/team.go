@@ -31,7 +31,16 @@ const (
 	// TeamPostStalled is emitted by the dispatcher when a worker stops making
 	// progress. It is a report, never an automatic termination.
 	TeamPostStalled = "stalled"
+	// TeamPostHint is a human guidance broadcast injected by the hint API so a
+	// worker that is already running sees it in the next inbox window. It is
+	// guidance, never evidence, and only the human hint endpoint writes it.
+	TeamPostHint = "hint"
 )
+
+// HintBroadcastPrefix is prepended to the team broadcast created by the human
+// hint endpoint. The prefix is repeated in the inbox renderer so the "not
+// evidence" status survives any consumer that only shows the text.
+const HintBroadcastPrefix = "Human hint (guidance, not evidence): "
 
 // Intel kinds are the adjudicable meaning of a team message. A message is
 // still not a finding: intel is a lead that must be restated with evidence
@@ -278,6 +287,8 @@ func MessageDomain(kind string) string {
 		return "attack"
 	case TeamPostStalled:
 		return "health"
+	case TeamPostHint:
+		return "coordination"
 	default:
 		return teamMessageDomainGeneral
 	}
@@ -391,7 +402,7 @@ func (s *Store) PostMessage(ctx context.Context, message Message) (Message, erro
 	switch message.Kind {
 	case TeamPostCredential, TeamPostBridge, TeamPostDeadEnd, TeamPostFindingClaim, TeamPostAsk,
 		TeamPostServiceHit, TeamPostExploitFound, TeamPostOpponentPatched, TeamPostFlagFormat,
-		TeamPostScore, TeamPostStalled:
+		TeamPostScore, TeamPostStalled, TeamPostHint:
 	default:
 		return Message{}, ErrInvalid
 	}
