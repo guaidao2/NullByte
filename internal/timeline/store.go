@@ -38,6 +38,7 @@ const (
 	EventPlannerFailed       = "planner_failed"
 	EventAssignmentConcluded = "assignment_concluded"
 	EventAssignmentReleased  = "assignment_released"
+	EventBatchFailed         = "batch_failed"
 	EventRunStalled          = "run_stalled"
 	// EventArchiveError records a forensic archive write failure. It never
 	// stops the timeline itself, but the run is paused and the full export's
@@ -149,6 +150,29 @@ type Finding struct {
 	// means the finding declared no proof-shaped string at all.
 	ProofMatch bool   `json:"proofMatch,omitempty"`
 	ProofNote  string `json:"proofNote,omitempty"`
+}
+
+// UnmarshalJSON tolerates non-string data values in planner/model output
+// (arrays, objects, numbers, bools). The stored/API contract remains
+// map[string]string: non-scalars become compact JSON strings. WorkerFinding has
+// the same guard; planner findings previously rejected an entire plan because
+// e.g. data.decoys was an array.
+func (f *Finding) UnmarshalJSON(data []byte) error {
+	type plain Finding
+	aux := &struct {
+		*plain
+		Data map[string]any `json:"data"`
+	}{plain: (*plain)(f)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Data != nil {
+		f.Data = make(map[string]string, len(aux.Data))
+		for key, value := range aux.Data {
+			f.Data[key] = scalarString(value)
+		}
+	}
+	return nil
 }
 
 // Goal is the run's acceptance condition. It is not a graph node.

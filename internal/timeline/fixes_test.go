@@ -71,18 +71,42 @@ func TestParsePlanRejectsNullAndUnknownFields(t *testing.T) {
 	}
 }
 
-// A truncation-repair turn that only echoes the empty template is a lost plan,
-// not a decision: the planner must report an error instead of letting the run
-// go idle with the goal still open.
-func TestRepairRejectsEmptyPlan(t *testing.T) {
+// An empty but valid repair answer is usable no-op feedback, not a fatal plan
+// error. The note makes the lack of material change explicit.
+func TestRepairAcceptsEmptyPlan(t *testing.T) {
 	provider := &fakeProvider{responses: []llm.Response{
-		{Content: `{"assignments":[{"target":"x"`},                                    // truncated
-		{Content: `{"assignments":[],"findings":[],"goalAchieved":false,"note":"x"}`}, // empty repair
-		{Content: `{"assignments":[],"findings":[],"goalAchieved":false,"note":"x"}`}, // empty repair again
+		{Content: `{"assignments":[{"target":"x"`},                                   // truncated
+		{Content: `{"assignments":[],"findings":[],"goalAchieved":false,"note":""}`}, // empty repair
 	}}
 	planner := &LLMPlanner{Provider: provider, Model: "test", MaxTokens: 1024}
-	if _, err := planner.Plan(context.Background(), PlanInput{Goal: Goal{Description: "get flag"}}); err == nil {
-		t.Fatal("an empty repair result must fail the plan, not become a no-op")
+	plan, err := planner.Plan(context.Background(), PlanInput{Goal: Goal{Description: "get flag"}})
+	if err != nil {
+		t.Fatalf("empty repair should be a no-op plan, got error: %v", err)
+	}
+	if len(plan.Assignments) != 0 || plan.GoalAchieved {
+		t.Fatalf("plan = %+v", plan)
+	}
+	if !strings.Contains(plan.Note, "no material change") {
+		t.Fatalf("empty repair note = %q", plan.Note)
+	}
+}
+
+// A non-scalar data value (an array of decoys) must not fail the whole plan.
+func TestPlannerToleratesNonScalarFindingData(t *testing.T) {
+	content := `{"assignments":[],"findings":[{"kind":"result","title":"cracked","data":{"decoys":["a","b"],"port":8080,"admin":true}}],"note":"ok"}`
+	plan, err := ParsePlan(content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Findings) != 1 {
+		t.Fatalf("findings = %+v", plan.Findings)
+	}
+	data := plan.Findings[0].Data
+	if data["decoys"] != `["a","b"]` {
+		t.Fatalf("decoys = %q, want compact JSON", data["decoys"])
+	}
+	if data["port"] != "8080" || data["admin"] != "true" {
+		t.Fatalf("scalar data = %+v", data)
 	}
 }
 

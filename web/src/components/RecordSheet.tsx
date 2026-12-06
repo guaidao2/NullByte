@@ -4,7 +4,7 @@ import type {
 } from "../types";
 import {
   assignmentFlowMeta, assignmentPhase, assignmentRole, assignmentStatus, eventKind, factData, factKind,
-  factRef, findingDetail, findingHeadline, findingKind, findingStatus, fullTime, shortTime, truncate,
+  factRef, findingDetail, findingHeadline, findingKind, findingStatus, fullTime, shortTime, stripUnverifiedPrefix, truncate,
 } from "../lib/format";
 import SubtimelinePanel, { type SubtimelineView } from "./SubtimelinePanel";
 import { Btn, KV, Mono, Pill, Sheet, Skeleton } from "./ui";
@@ -170,7 +170,9 @@ function FindingBody({
   const fact = factKind(finding.factKind, finding.kind);
   const data = factData(finding.data);
   const long = findingDetail(finding);
-  const summary = (finding.summary ?? "").trim();
+  const summary = finding.unverified
+    ? stripUnverifiedPrefix(finding.summary ?? "")
+    : (finding.summary ?? "").trim();
   const hasOwnTitle = Boolean(summary && (finding.title ?? "").trim());
 
   return (
@@ -179,6 +181,7 @@ function FindingBody({
         <KV label="写入者"><span className="kv-actor"><UserRound size={12} />{finding.actor || "kernel"}</span></KV>
         <KV label="写入时间">{fullTime(finding.ts)}</KV>
         <KV label="状态">{findingStatus(finding.status).label}</KV>
+        {finding.unverified ? <KV label="验证"><span className="tag-unverified">未验证</span></KV> : null}
         {fact ? <KV label="事实类型"><span className={`kind-tag kind-${fact.tone}`}>{fact.label}</span> <span className="kv-note">{fact.hint}</span></KV> : null}
         <KV label="作用对象">{finding.target || "—"}</KV>
         {sourceAssignment ? (

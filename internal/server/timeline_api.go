@@ -261,9 +261,7 @@ func (s *Server) handleTimelineRun(w http.ResponseWriter, r *http.Request) {
 			})
 		},
 		OnEvent: func(event timeline.Event) {
-			s.hub.Broadcast(run.ID, map[string]any{
-				"type": "timeline.event", "runId": run.ID, "event": event,
-			})
+			s.onTimelineEvent(run.ID, event)
 		},
 	}
 	service := &timeline.Service{
@@ -272,6 +270,7 @@ func (s *Server) handleTimelineRun(w http.ResponseWriter, r *http.Request) {
 		DisableInitialExploration: runtimeCfg.TimelineBootstrapSeconds <= 0,
 		BootstrapBudget:           bootstrapBudget,
 		BatchStopped:              stopBatch.Load,
+		BatchFailureLimit:         runtimeCfg.TimelineBatchFailureLimit,
 	}
 
 	// Keep the stored run status in step with the timeline: active while it can
@@ -360,6 +359,27 @@ func (s *Server) handleTimelineRun(w http.ResponseWriter, r *http.Request) {
 		"extractedFlags": flags,
 		"flagsNote":      "extracted from this run's EventEvidence bodies for display; not proof",
 	})
+}
+
+// onTimelineEvent forwards a timeline event to the console and, for a goal
+// candidate, wakes the run's planner immediately. The candidate is only a
+// decision signal: the planner still decides whether the goal is achieved.
+func (s *Server) onTimelineEvent(runID string, event timeline.Event) {
+	s.hub.Broadcast(runID, map[string]any{
+		"type": "timeline.event", "runId": runID, "event": event,
+	})
+	if event.Kind != timeline.EventGoalCandidate {
+		return
+	}
+	active, ok := s.timelineRuns.Load(runID)
+	if !ok {
+		return // the run is not currently being scheduled; nothing to wake
+	}
+	service, ok := active.(*timeline.Service)
+	if !ok || service == nil {
+		return
+	}
+	service.Wake(runID)
 }
 
 func (s *Server) handleTimelineHint(w http.ResponseWriter, r *http.Request) {

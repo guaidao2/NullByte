@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 )
 
 type fakeWorker struct {
@@ -189,7 +190,9 @@ func TestWorkerReceivesOriginScope(t *testing.T) {
 	if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "workspace", Objective: "inventory"}); err != nil {
 		t.Fatal(err)
 	}
-	worker := &fakeWorker{}
+	worker := &fakeWorker{result: WorkerResult{
+		Evidence: []EvidenceDraft{{Target: "workspace", Summary: "observed", Body: "raw"}},
+	}}
 	service := &WorkerService{Store: tl, Worker: worker}
 	claimed, err := service.RunOnce(ctx, runID, "worker-scope")
 	if err != nil || !claimed {
@@ -370,8 +373,8 @@ func TestWorkerEmptyResultFailsAssignment(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := &WorkerService{Store: tl, Worker: &fakeWorker{result: WorkerResult{}}}
-	if ran, err := service.RunOnce(ctx, runID, "worker-a"); err != nil || !ran {
-		t.Fatalf("run once = %v, %v", ran, err)
+	if ran, err := service.RunOnce(ctx, runID, "worker-a"); err == nil || !ran {
+		t.Fatalf("run once = %v, %v; an empty result must be reported as a failure", ran, err)
 	}
 	findings, err := tl.Findings(ctx, runID, 0)
 	if err != nil || len(findings) != 0 {
@@ -556,5 +559,119 @@ func TestSynthesizedTitleKeepsFinding(t *testing.T) {
 	}
 	if got := synthesizedTitle(WorkerFinding{}); got != "" {
 		t.Fatalf("empty draft must stay empty, got %q", got)
+	}
+}
+
+// A fast slot keeps claiming after finishing its assignment instead of idling
+// behind a slow sibling.
+type slowShortWorker struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (w *slowShortWorker) Run(_ context.Context, input WorkerInput) (WorkerResult, error) {
+	w.mu.Lock()
+	w.calls++
+	w.mu.Unlock()
+	if input.Assignment.Objective == "long" {
+		time.Sleep(250 * time.Millisecond)
+	}
+	return WorkerResult{Evidence: []EvidenceDraft{{
+		Target: input.Assignment.Target, Summary: "observed", Body: "raw",
+	}}}, nil
+}
+
+func TestWorkerServiceRunBatchFillsFinishedSlots(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i, objective := range []string{"long", "short-1", "short-2", "short-3"} {
+		if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "batch", Objective: objective}); err != nil {
+			t.Fatal(err)
+		}
+		_ = i
+	}
+	worker := &slowShortWorker{}
+	service := &WorkerService{Store: tl, Worker: worker}
+	ran, err := service.RunBatch(ctx, runID, "batch-worker", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ran != 4 {
+		t.Fatalf("ran = %d, want 4 (fast slot must keep claiming)", ran)
+	}
+	done, err := tl.Assignments(ctx, runID, AssignmentDone)
+	if err != nil || len(done) != 4 {
+		t.Fatalf("done = %+v, %v", done, err)
+	}
+}
+
+func TestWorkerServiceRunBatchStopsAfterGoalCandidate(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "batch", Objective: fmt.Sprintf("step-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := &WorkerService{Store: tl, Worker: &candidateWorker{}}
+	ran, err := service.RunBatch(ctx, runID, "batch-worker", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ran != 1 {
+		t.Fatalf("ran = %d after goal candidate, want 1", ran)
+	}
+	open, err := tl.Assignments(ctx, runID, AssignmentPending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(open) != 2 {
+		t.Fatalf("remaining pending = %d, want 2 (candidate stops new claims)", len(open))
+	}
+}
+
+type pauseAfterFirstWorker struct {
+	mu     sync.Mutex
+	paused bool
+}
+
+func (w *pauseAfterFirstWorker) Run(_ context.Context, _ WorkerInput) (WorkerResult, error) {
+	w.mu.Lock()
+	w.paused = true
+	w.mu.Unlock()
+	return WorkerResult{Evidence: []EvidenceDraft{{Target: "batch", Summary: "ok", Body: "raw"}}}, nil
+}
+
+func (w *pauseAfterFirstWorker) stopped() bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.paused
+}
+
+func TestWorkerServiceRunBatchStopsClaimingWhenPaused(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "batch", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "batch", Objective: fmt.Sprintf("step-%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	worker := &pauseAfterFirstWorker{}
+	service := &WorkerService{Store: tl, Worker: worker, StopRequested: worker.stopped}
+	ran, err := service.RunBatch(ctx, runID, "batch-worker", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ran != 1 {
+		t.Fatalf("ran = %d after pause, want 1", ran)
 	}
 }

@@ -222,6 +222,7 @@ export default function FindingsView({ runId, overview, onSelect, onBack }: Prop
                     <span className="record-main">
                       <strong title={findingHeadline(finding)}>{truncate(findingHeadline(finding), 120)}</strong>
                       <span className="record-chips">
+                        {finding.unverified ? <span className="tag-unverified">未验证</span> : null}
                         {fact ? (
                           <span className={`kind-tag kind-${fact.tone}`} title={fact.hint}>{fact.label}</span>
                         ) : null}

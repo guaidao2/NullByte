@@ -31,6 +31,53 @@ func (w *candidateWorker) Run(_ context.Context, input WorkerInput) (WorkerResul
 	}}}, nil
 }
 
+type genericResultWorker struct{}
+
+func (w *genericResultWorker) Run(_ context.Context, input WorkerInput) (WorkerResult, error) {
+	return WorkerResult{Findings: []WorkerFinding{{
+		Kind: FindingResult, Title: "service defended",
+		Summary: "blue team held the target service",
+		Body:    "availability stayed up for the whole defense window",
+		Target:  input.Assignment.Target, Status: StatusConfirmed,
+	}}}, nil
+}
+
+// A result finding is a candidate even when it has no flag-shaped text: AWD
+// defense outcomes ("service held", "domain admin obtained") must reach the
+// planner through the same wake path.
+func TestGenericResultFindingBecomesGoalCandidate(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "hold the target service", "service remains available"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tl.Assign(ctx, runID, AssignmentDraft{Target: "svc-a", Objective: "defend the service"}); err != nil {
+		t.Fatal(err)
+	}
+	service := &WorkerService{Store: tl, Worker: &genericResultWorker{}}
+	ran, err := service.RunOnce(ctx, runID, "worker-defense")
+	if err != nil || !ran {
+		t.Fatalf("run once = %v, %v", ran, err)
+	}
+	candidate, err := tl.LatestGoalCandidate(ctx, runID)
+	if err != nil {
+		t.Fatalf("no goal candidate for a non-flag result finding: %v", err)
+	}
+	if candidate.Actor != "worker-defense" {
+		t.Fatalf("candidate actor = %q", candidate.Actor)
+	}
+	var body struct {
+		FindingID string `json:"findingId"`
+		Flag      string `json:"flag"`
+	}
+	if err := json.Unmarshal([]byte(candidate.Body), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.FindingID == "" || body.Flag != "" {
+		t.Fatalf("candidate body = %q, want finding id and no flag", candidate.Body)
+	}
+}
+
 func TestGoalCandidateSignalsWithoutAchieving(t *testing.T) {
 	tl, runID := newTimeline(t)
 	ctx := context.Background()

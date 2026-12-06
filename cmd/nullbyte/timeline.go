@@ -20,6 +20,19 @@ import (
 	"github.com/guaidao2/nullbyte/internal/timeline"
 )
 
+// applySchedulerLimits keeps the CLI wiring of scheduler-only Service knobs in
+// one place so a new limit cannot be silently left at its zero value while the
+// server passes the configured value.
+func applySchedulerLimits(service *timeline.Service, runtime config.RuntimeConfig) {
+	if service == nil {
+		return
+	}
+	service.MaxWorkers = runtime.TimelineWorkers
+	service.DisableInitialExploration = !runtime.ExplorationEnabled()
+	service.BootstrapBudget = runtime.BootstrapSoftBudget()
+	service.BatchFailureLimit = runtime.TimelineBatchFailureLimit
+}
+
 // runTimeline runs the evidence-native kernel for one existing run.
 func runTimeline(args []string) {
 	fs := flag.NewFlagSet("timeline", flag.ExitOnError)
@@ -162,10 +175,8 @@ func runTimeline(args []string) {
 			// server does it: the CLI never runs a worker in-process.
 			Worker: processWorker,
 		},
-		MaxWorkers:                cfg.Runtime.TimelineWorkers,
-		DisableInitialExploration: !cfg.Runtime.ExplorationEnabled(),
-		BootstrapBudget:           cfg.Runtime.BootstrapSoftBudget(),
 	}
+	applySchedulerLimits(service, cfg.Runtime)
 	plans, ran, runErr := service.Run(runCtx, run.ID, *workerID)
 	if plannerArchive != nil {
 		if sessionArchive, ok := plannerArchive.(*timeline.SessionArchive); ok && sessionArchive.Err() != nil {

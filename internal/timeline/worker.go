@@ -433,6 +433,27 @@ func (s *WorkerService) startHeartbeat(ctx context.Context, assignmentID, worker
 
 // RunBatch claims and runs up to workers assignments concurrently. Each
 // concurrent slot uses a distinct worker id so claims/leases remain attributable.
+// BatchFailureError reports a batch in which every claimed assignment failed.
+// The scheduler records it and decides whether to continue; it is not itself a
+// run-terminal error.
+type BatchFailureError struct {
+	Err error
+}
+
+func (e *BatchFailureError) Error() string {
+	if e == nil || e.Err == nil {
+		return "timeline: every assignment in the batch failed"
+	}
+	return "timeline: every assignment in the batch failed: " + e.Err.Error()
+}
+
+func (e *BatchFailureError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
 func (s *WorkerService) RunBatch(ctx context.Context, runID, workerID string, workers int) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
@@ -454,30 +475,61 @@ func (s *WorkerService) RunBatch(ctx context.Context, runID, workerID string, wo
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
-			did, err := s.RunOnce(batchCtx, runID, fmt.Sprintf("%s-%d", workerID, index+1))
-			mu.Lock()
-			defer mu.Unlock()
-			if did {
-				ran++
-			}
-			if err != nil {
-				if firstErr == nil {
-					firstErr = err
+			slotWorkerID := fmt.Sprintf("%s-%d", workerID, index+1)
+			for {
+				// Re-check stop/ctx before every claim. A stopped batch or a
+				// pause must not claim another assignment after the current one.
+				if batchCtx.Err() != nil || state.Stopped() {
+					return
 				}
-			} else if did {
-				succeeded++
+				if s.StopRequested != nil && s.StopRequested() {
+					return
+				}
+				did, err := s.RunOnce(batchCtx, runID, slotWorkerID)
+				mu.Lock()
+				if did {
+					ran++
+				}
+				if err != nil {
+					if firstErr == nil {
+						firstErr = err
+					}
+				} else if did {
+					succeeded++
+				}
+				mu.Unlock()
+				if !did {
+					return
+				}
+				if err != nil {
+					// The assignment is already marked failed. Keep the slot
+					// available for other claimable work; Run() decides whether
+					// consecutive all-failed batches should end the run.
+					continue
+				}
 			}
 		}(i)
 	}
 	wg.Wait()
-	// A single failed slot must not abort work that other slots completed. The
-	// failed assignment is already marked failed on the timeline; the next loop
-	// can replan from there. Only fail the batch when nothing actually completed.
 	if firstErr != nil && succeeded == 0 {
-		return ran, firstErr
+		// All claimed assignments failed. Record it, but let the scheduler
+		// continue to the next round/planner decision.
+		if s.Store != nil {
+			_, _ = s.Store.Append(ctx, Event{
+				RunID: runID, Actor: "orchestrator", Kind: EventBatchFailed,
+				Summary: "every assignment in the batch failed",
+				Body:    firstErr.Error(),
+			})
+		}
+		return ran, &BatchFailureError{Err: firstErr}
 	}
 	return ran, nil
 }
+
+// errEmptyWorkerResult marks a child that exited successfully but produced no
+// evidence or finding. The assignment is failed, and the batch must see an
+// error so all-empty batches count toward the failure limit.
+var errEmptyWorkerResult = errors.New("timeline: worker returned no evidence or finding")
 
 // RunOnce claims and executes at most one assignment. It returns true when an
 // assignment was claimed (success or failure), false when the queue is empty.
@@ -589,6 +641,16 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 		input.Team = session.Input()
 	}
 	result, err := s.Worker.Run(runCtx, input)
+	if workerCtx.Err() != nil {
+		// The batch/run was canceled while the worker was in flight. Its late
+		// result must not write evidence/findings or complete the assignment.
+		failErr := s.Store.FailAssignment(bookCtx, assignment.ID, workerID,
+			"assignment canceled before its result was applied")
+		if failErr != nil && !errors.Is(failErr, ErrConflict) {
+			return true, failErr
+		}
+		return true, workerCtx.Err()
+	}
 	if errors.Is(runCtx.Err(), context.DeadlineExceeded) && workerCtx.Err() == nil {
 		softTimedOut = true
 	}
@@ -662,7 +724,7 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 			}
 			return true, failErr
 		}
-		return true, nil
+		return true, errEmptyWorkerResult
 	}
 	candidateFlag := ""
 	candidateFinding := ""

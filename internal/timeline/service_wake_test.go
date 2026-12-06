@@ -2,7 +2,9 @@ package timeline
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -48,13 +50,19 @@ func (p *wakePlanner) snapshot() (calls, maxActive int) {
 }
 
 type blockingWorker struct {
-	started chan struct{}
-	release chan struct{}
-	once    sync.Once
+	started  chan struct{}
+	release  chan struct{}
+	canceled chan struct{}
+	once     sync.Once
+	cancel   sync.Once
 }
 
 func newBlockingWorker() *blockingWorker {
-	return &blockingWorker{started: make(chan struct{}), release: make(chan struct{})}
+	return &blockingWorker{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		canceled: make(chan struct{}),
+	}
 }
 
 func (w *blockingWorker) Run(ctx context.Context, _ WorkerInput) (WorkerResult, error) {
@@ -66,6 +74,7 @@ func (w *blockingWorker) Run(ctx context.Context, _ WorkerInput) (WorkerResult, 
 			Done:     true,
 		}, nil
 	case <-ctx.Done():
+		w.cancel.Do(func() { close(w.canceled) })
 		return WorkerResult{}, ctx.Err()
 	}
 }
@@ -92,7 +101,7 @@ func TestServiceHintWakePlansBeforeBatchFinishes(t *testing.T) {
 		t.Fatal(err)
 	}
 	markBootstrapDone(t, tl, runID)
-	planner := &wakePlanner{goalAfter: 2, sleep: 30 * time.Millisecond}
+	planner := &wakePlanner{sleep: 30 * time.Millisecond}
 	worker := newBlockingWorker()
 	service := &Service{
 		Store:        tl,
@@ -320,5 +329,197 @@ func TestServiceWakeNeverRunsPlannersConcurrently(t *testing.T) {
 	}
 	if _, maxActive := planner.snapshot(); maxActive > 1 {
 		t.Fatalf("planners ran concurrently: max active = %d", maxActive)
+	}
+}
+
+// A wake planner that decides the goal is achieved cancels the in-flight batch
+// immediately; Run still waits for the batch to unwind before returning.
+func TestServiceWakeGoalCancelsBatch(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "get flag", "reproducible evidence"); err != nil {
+		t.Fatal(err)
+	}
+	markBootstrapDone(t, tl, runID)
+	planner := &wakePlanner{goalAfter: 2, sleep: 10 * time.Millisecond}
+	worker := newBlockingWorker()
+	service := &Service{
+		Store:        tl,
+		Orchestrator: &Orchestrator{Store: tl, Planner: planner, MaxAssignments: 3},
+		Workers:      &WorkerService{Store: tl, Worker: worker},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := service.Run(ctx, runID, "goal-worker")
+		done <- err
+	}()
+	select {
+	case <-worker.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker never started")
+	}
+	service.Wake(runID)
+	waitForPlannerCalls(t, planner, 2)
+	select {
+	case <-worker.canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("goal achieved did not cancel the in-flight worker")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run after goal achieved: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after the canceled batch unwound")
+	}
+}
+
+// An external goal achievement is detected while the batch is blocked and
+// cancels it, without waiting for the worker to finish naturally.
+func TestServiceExternalGoalCancelsBatch(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "get flag", ""); err != nil {
+		t.Fatal(err)
+	}
+	markBootstrapDone(t, tl, runID)
+	planner := &wakePlanner{}
+	worker := newBlockingWorker()
+	service := &Service{
+		Store:        tl,
+		Orchestrator: &Orchestrator{Store: tl, Planner: planner, MaxAssignments: 3},
+		Workers:      &WorkerService{Store: tl, Worker: worker},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := service.Run(ctx, runID, "external-goal-worker")
+		done <- err
+	}()
+	select {
+	case <-worker.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker never started")
+	}
+	if _, err := tl.AchieveGoal(ctx, runID, "human", "done elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-worker.canceled:
+	case <-time.After(4 * time.Second):
+		t.Fatal("external goal achieved did not cancel the batch")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("run after external goal: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after external goal")
+	}
+}
+
+// Pause is not goal completion: it stops new claims but leaves in-flight
+// workers running.
+func TestServicePauseCancelsInFlightWorker(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "get flag", ""); err != nil {
+		t.Fatal(err)
+	}
+	markBootstrapDone(t, tl, runID)
+	planner := &wakePlanner{}
+	worker := newBlockingWorker()
+	var paused atomic.Bool
+	service := &Service{
+		Store:        tl,
+		Orchestrator: &Orchestrator{Store: tl, Planner: planner, MaxAssignments: 3},
+		Workers:      &WorkerService{Store: tl, Worker: worker},
+		BatchStopped: paused.Load,
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := service.Run(ctx, runID, "pause-worker")
+		done <- err
+	}()
+	select {
+	case <-worker.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker never started")
+	}
+	paused.Store(true)
+	select {
+	case <-worker.canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("pause did not cancel the in-flight worker")
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("paused run returned an error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after pause")
+	}
+	goal, err := tl.Goal(ctx, runID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if goal.Status == GoalAchieved {
+		t.Fatal("pause must not mark the goal achieved")
+	}
+}
+
+type failingBlockingWorker struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (w *failingBlockingWorker) Run(_ context.Context, _ WorkerInput) (WorkerResult, error) {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	return WorkerResult{}, errors.New("batch boom")
+}
+
+// If the external goal and a batch error become ready together, the goal wins:
+// Run returns success instead of reporting the batch failure.
+func TestServiceExternalGoalWinsOverSimultaneousBatchError(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	if _, err := tl.EnsureGoal(ctx, runID, "get flag", ""); err != nil {
+		t.Fatal(err)
+	}
+	markBootstrapDone(t, tl, runID)
+	planner := &wakePlanner{}
+	worker := &failingBlockingWorker{started: make(chan struct{}), release: make(chan struct{})}
+	service := &Service{
+		Store:        tl,
+		Orchestrator: &Orchestrator{Store: tl, Planner: planner, MaxAssignments: 3},
+		Workers:      &WorkerService{Store: tl, Worker: worker},
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := service.Run(ctx, runID, "race-worker")
+		done <- err
+	}()
+	select {
+	case <-worker.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("worker never started")
+	}
+	// Close the goal, then let the failing batch return immediately; the
+	// ticker has not fired, so only the post-batch recheck can save the run.
+	if _, err := tl.AchieveGoal(ctx, runID, "human", "done elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	close(worker.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("goal achieved but run reported batch error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return")
 	}
 }

@@ -145,13 +145,20 @@ export function findingStatus(status: string) {
 // and the list use, `detail` is the long evidence only the drawer shows.
 // Older rows only have title/body, so every reader goes through these helpers.
 
-export function findingHeadline(finding: { summary?: string; title?: string; body?: string }): string {
-  const summary = (finding.summary ?? "").trim();
+export function findingHeadline(finding: { summary?: string; title?: string; body?: string; unverified?: boolean }): string {
+  const clean = (value: string) => finding.unverified ? stripUnverifiedPrefix(value) : value.trim();
+  const summary = clean(finding.summary ?? "");
   if (summary) return summary;
-  const title = (finding.title ?? "").trim();
+  const title = clean(finding.title ?? "");
   if (title) return title;
-  const body = (finding.body ?? "").trim();
+  const body = clean(finding.body ?? "");
   return body || "未命名记录";
+}
+
+/** The backend persists a leading marker on unverified text. The badge carries
+ * that meaning in the UI, so strip the literal prefix to avoid double display. */
+export function stripUnverifiedPrefix(text: string): string {
+  return text.replace(/^\[unverified\]\s*/i, "").trim();
 }
 
 /** True only when the record really has a summary separate from its title. */
@@ -159,10 +166,11 @@ export function hasHeadline(finding: { summary?: string; title?: string }): bool
   return Boolean((finding.summary ?? "").trim() && (finding.title ?? "").trim());
 }
 
-export function findingDetail(finding: { detail?: string; body?: string }): string {
-  const detail = (finding.detail ?? "").trim();
+export function findingDetail(finding: { detail?: string; body?: string; unverified?: boolean }): string {
+  const clean = (value: string) => finding.unverified ? stripUnverifiedPrefix(value) : value.trim();
+  const detail = clean(finding.detail ?? "");
   if (detail) return detail;
-  return (finding.body ?? "").trim();
+  return clean(finding.body ?? "");
 }
 
 export const factKindMeta: Record<string, { label: string; tone: Tone; hint: string }> = {

@@ -24,6 +24,11 @@ type batchOutcome struct {
 // bound, not the normal path.
 const batchCancelGrace = 10 * time.Second
 
+// goalPollInterval is how often a running batch checks for an external goal
+// achievement (planner wake covers planner-driven completion). The batch is
+// canceled as soon as the goal closes.
+const goalPollInterval = time.Second
+
 // Service wires the append-only timeline, orchestrator and worker pool into
 // one small run loop.
 type Service struct {
@@ -44,10 +49,16 @@ type Service struct {
 	// BatchStopped lets a commander stop a running batch from claiming new
 	// assignments without killing workers already in flight.
 	BatchStopped func() bool
+	// BatchFailureLimit ends the run after this many consecutive batches where
+	// every claimed assignment failed. Zero means no limit (the caller opted
+	// out explicitly).
+	BatchFailureLimit int
 	// LastStall explains the last no-progress stop, for the caller to record
 	// as the run's terminal reason. Empty when the run ended any other way.
 	LastStall    string
 	stallPending bool
+	// consecutiveBatchFailures is reset by any successful batch.
+	consecutiveBatchFailures int
 
 	// Wake signals are per run and coalescing (capacity 1). The hint endpoint
 	// calls Wake so the planner re-reads the hint while the current worker
@@ -264,6 +275,8 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 	ranCount := 0
 	lastFindingCount := -1
 	stalledRounds := 0
+	forcePlanNext := false
+	leaseWaitNotified := false
 	wakeCh := s.registerWake(runID)
 	defer s.unregisterWake(runID, wakeCh)
 	for {
@@ -272,7 +285,8 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 		}
 		// Coalesce a wake into this round's shouldPlan decision so a hint that
 		// arrived between rounds cannot cause a normal plan plus a wake plan.
-		forcePlan := consumeWake(wakeCh)
+		forcePlan := consumeWake(wakeCh) || forcePlanNext
+		forcePlanNext = false
 		if s.BatchStopped != nil && s.BatchStopped() {
 			_, _ = s.Store.Append(ctx, Event{
 				RunID: runID, Actor: "orchestrator", Kind: EventMessage,
@@ -383,18 +397,22 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 		}
 
 		// Run the batch off the scheduler goroutine so a hint wake can run the
-		// planner immediately. In-flight workers are never canceled by a hint;
-		// only run-context cancellation stops them.
+		// planner immediately. A hint never cancels in-flight workers; goal
+		// completion does (Cairn cancels running tasks when the project stops).
+		batchCtx, cancelBatch := context.WithCancel(ctx)
 		batchCh := make(chan batchOutcome, 1)
 		go func() {
-			ran, err := s.Workers.RunBatch(ctx, runID, workerID, s.MaxWorkers)
+			ran, err := s.Workers.RunBatch(batchCtx, runID, workerID, s.MaxWorkers)
 			batchCh <- batchOutcome{ran: ran, err: err}
 		}()
 		var outcome batchOutcome
 		var wakeErr error
 		wakeGoalAchieved := false
+		externalGoalAchieved := false
+		pausedDuringBatch := false
 		batchDone := false
 		wake := wakeCh
+		goalTicker := time.NewTicker(goalPollInterval)
 		for !batchDone {
 			// Prefer a ready wake over a ready batch so a hint that landed at
 			// the same instant is planned rather than left pending.
@@ -407,6 +425,8 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 				}
 				if plan.GoalAchieved {
 					wakeGoalAchieved = true
+					cancelBatch()
+					wake = nil
 				}
 				continue
 			}
@@ -422,6 +442,8 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 						wake = nil
 					} else if plan.GoalAchieved {
 						wakeGoalAchieved = true
+						cancelBatch()
+						wake = nil
 					}
 				}
 			case <-wake:
@@ -433,10 +455,26 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 				}
 				if plan.GoalAchieved {
 					wakeGoalAchieved = true
+					cancelBatch()
+					wake = nil
+				}
+			case <-goalTicker.C:
+				// Goal completion wins over a simultaneous pause.
+				if goal, err := s.Store.Goal(ctx, runID); err == nil && goal.Status == GoalAchieved {
+					externalGoalAchieved = true
+					cancelBatch()
+					continue
+				}
+				if s.BatchStopped != nil && s.BatchStopped() {
+					// Pause is immediate: cancel in-flight workers instead of
+					// waiting for the current long assignment to finish.
+					pausedDuringBatch = true
+					cancelBatch()
 				}
 			case <-ctx.Done():
-				// Do not release run locks while a worker is still in flight:
-				// wait for the batch to observe cancellation and return.
+				// Cancel the batch and do not release run locks while a worker
+				// is still in flight.
+				cancelBatch()
 				select {
 				case <-batchCh:
 				case <-time.After(batchCancelGrace):
@@ -445,11 +483,19 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 						Summary: "worker batch did not stop after cancellation",
 						Body:    fmt.Sprintf("waited %s after ctx cancellation", batchCancelGrace),
 					})
+					_, _ = s.Store.ReleaseRunAssignments(context.WithoutCancel(ctx), runID)
+					goalTicker.Stop()
 					return plans, ranCount, fmt.Errorf("timeline: worker batch did not stop after cancellation: %w", ctx.Err())
 				}
+				// Release any assignment the batch could not unwind so a resume
+				// does not find a permanently leased row.
+				_, _ = s.Store.ReleaseRunAssignments(context.WithoutCancel(ctx), runID)
+				goalTicker.Stop()
 				return plans, ranCount, ctx.Err()
 			}
 		}
+		goalTicker.Stop()
+		cancelBatch()
 		if wakeErr != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return plans, ranCount, ctxErr
@@ -457,16 +503,46 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 			return plans, ranCount, wakeErr
 		}
 		ran, err := outcome.ran, outcome.err
+		ranCount += ran
+		// The goal may have been achieved externally at the same instant the
+		// batch completed (or failed), so the ticker's flag can still be false
+		// here. Re-read once: a closed goal means run success, not a batch error.
+		if !wakeGoalAchieved && !externalGoalAchieved {
+			if goal, gerr := s.Store.Goal(ctx, runID); gerr == nil && goal.Status == GoalAchieved {
+				externalGoalAchieved = true
+			}
+		}
+		if wakeGoalAchieved || externalGoalAchieved {
+			return plans, ranCount, nil
+		}
+		if pausedDuringBatch {
+			_, _ = s.Store.Append(ctx, Event{
+				RunID: runID, Actor: "orchestrator", Kind: EventMessage,
+				Summary: "batch paused",
+				Body:    "the commander paused the batch; in-flight workers were canceled and no new work was claimed",
+			})
+			return plans, ranCount, nil
+		}
 		if err != nil {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return plans, ranCount, ctxErr
 			}
+			var batchFailure *BatchFailureError
+			if errors.As(err, &batchFailure) {
+				s.consecutiveBatchFailures++
+				if limit := s.BatchFailureLimit; limit > 0 && s.consecutiveBatchFailures >= limit {
+					return plans, ranCount, fmt.Errorf(
+						"timeline: %d consecutive all-failed batches, last: %w",
+						s.consecutiveBatchFailures, batchFailure.Err)
+				}
+				// A single all-failed batch is not fatal: ask the planner for a
+				// new direction on the next scheduler round.
+				forcePlanNext = true
+				continue
+			}
 			return plans, ranCount, err
 		}
-		ranCount += ran
-		if wakeGoalAchieved {
-			return plans, ranCount, nil
-		}
+		s.consecutiveBatchFailures = 0
 		if ran == 0 {
 			// No claimable work and no material change can wake the planner.
 			// If a hint wake arrived at this boundary, plan it before exiting.
@@ -477,17 +553,36 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 			if planned {
 				continue
 			}
-			// If open assignments remain they are leased to another worker;
-			// say so instead of returning success with no explanation.
+			// Open assignments may be leased to a worker that is still alive.
+			// Wait for the nearest lease to expire (or a hint/pause/goal) and
+			// retry instead of returning and leaving the run idle for 30min.
 			if current, stateErr := s.Store.PlanState(ctx, runID); stateErr == nil && current.OpenAssignments > 0 {
-				_, _ = s.Store.Append(ctx, Event{
-					RunID: runID, Actor: "orchestrator", Kind: EventMessage,
-					Summary: "no claimable work",
-					Body:    "open assignments are still leased; run again after the lease expires or cancel the stale claim",
-				})
+				if !leaseWaitNotified {
+					_, _ = s.Store.Append(ctx, Event{
+						RunID: runID, Actor: "orchestrator", Kind: EventMessage,
+						Summary: "waiting for leased assignments",
+						Body:    "no claimable assignment right now; waiting for the current lease to expire before retrying",
+					})
+					leaseWaitNotified = true
+				}
+				timer := time.NewTimer(s.nextLeaseWait(ctx, runID))
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return plans, ranCount, ctx.Err()
+				case <-wakeCh:
+					timer.Stop()
+					if _, err := s.planOnWake(ctx, runID, wakeCh, &plans); err != nil {
+						return plans, ranCount, err
+					}
+				case <-timer.C:
+				}
+				continue
 			}
+			leaseWaitNotified = false
 			return plans, ranCount, nil
 		}
+		leaseWaitNotified = false
 		if s.BatchStopped != nil && s.BatchStopped() {
 			planned, _, wakeErr := s.consumeWakePlan(ctx, runID, wakeCh, &plans)
 			if wakeErr != nil {
@@ -521,6 +616,13 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 func (s *Service) runPlan(ctx context.Context, runID string) (Plan, error) {
 	s.plannerMu.Lock()
 	defer s.plannerMu.Unlock()
+	// Snapshot before the planner reads/writes: findings or candidates that
+	// land while the planner is running must remain "new" for the next
+	// shouldPlan, not be swallowed into this checkpoint.
+	before, err := s.Store.PlanState(ctx, runID)
+	if err != nil {
+		return Plan{}, err
+	}
 	plan, err := s.Orchestrator.RunOnce(ctx, runID)
 	if err != nil {
 		return Plan{}, err
@@ -537,20 +639,46 @@ func (s *Service) runPlan(ctx context.Context, runID string) (Plan, error) {
 	if brief, berr := BuildBrief(ctx, s.Store, runID, nextBrief); berr == nil {
 		_, _ = s.Store.SaveBrief(ctx, brief)
 	}
-	// Save the post-plan state: the new assignments are part of the material
-	// world, and completing them must wake the planner again.
-	next, err := s.Store.PlanState(ctx, runID)
+	// Use the pre-plan baseline for the material counters, but the post-plan
+	// open-assignment count: the assignments this plan just created are the
+	// baseline for the next completion check, not a "new change".
+	after, err := s.Store.PlanState(ctx, runID)
 	if err != nil {
 		return Plan{}, err
 	}
 	if err := s.Store.SaveCheckpoint(ctx, Checkpoint{
-		RunID: next.RunID, LastSeq: next.LastSeq, FindingCount: next.FindingCount,
-		OpenAssignments: next.OpenAssignments, BootstrapDone: next.BootstrapDone,
-		GoalStatus: next.GoalStatus,
+		RunID: after.RunID, LastSeq: before.LastSeq, FindingCount: before.FindingCount,
+		OpenAssignments: after.OpenAssignments, BootstrapDone: before.BootstrapDone,
+		GoalStatus: before.GoalStatus,
 	}); err != nil {
 		return Plan{}, err
 	}
 	return plan, nil
+}
+
+// nextLeaseWait returns how long to sleep before retrying a claim: the nearest
+// running lease expiry, capped at one second so pause/goal/wake stay
+// responsive. Zero/unknown leases fall back to a short retry.
+func (s *Service) nextLeaseWait(ctx context.Context, runID string) time.Duration {
+	assignments, err := s.Store.Assignments(ctx, runID, AssignmentRunning)
+	if err != nil || len(assignments) == 0 {
+		return time.Second
+	}
+	wait := time.Second
+	for _, assignment := range assignments {
+		claimed, err := time.Parse(time.RFC3339Nano, assignment.ClaimedAt)
+		if err != nil {
+			continue
+		}
+		remaining := time.Until(claimed.Add(DefaultAssignmentLease))
+		if remaining < 10*time.Millisecond {
+			remaining = 10 * time.Millisecond
+		}
+		if remaining < wait {
+			wait = remaining
+		}
+	}
+	return wait
 }
 
 // reportStall reports that consecutive scheduler rounds produced no new

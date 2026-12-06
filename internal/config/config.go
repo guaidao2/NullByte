@@ -125,6 +125,9 @@ type RuntimeConfig struct {
 	TimelineWorkers     int `json:"timelineWorkers"`
 	TimelineAssignments int `json:"timelineAssignments"`
 	TimelineEvents      int `json:"timelineEvents"`
+	// TimelineBatchFailureLimit stops a run after this many consecutive
+	// all-failed batches. 0 means no limit. Default 3.
+	TimelineBatchFailureLimit int `json:"timelineBatchFailureLimit"`
 	// TimelineWorkerTimeoutSeconds is a hard child-process budget. Zero (the
 	// default) means no handler-side deadline: only an external cancel stops a
 	// worker. Set it only when a platform needs an explicit bound.
@@ -476,17 +479,18 @@ func Default() Config {
 		Skills:    []string{filepath.Join(base, "skills")},
 		Auth:      AuthConfig{Username: "bot", SessionDays: 7},
 		Runtime: RuntimeConfig{
-			MaxIterations:       0,
-			MaxOutputTokens:     32768,
-			MaxAutoTurns:        0,
-			ContextMessages:     80,
-			ContextWindow:       1000000,
-			ToolResultChars:     24000,
-			AutoContinue:        true,
-			AutoContinueWait:    2,
-			TimelineWorkers:     3,
-			TimelineAssignments: 3,
-			TimelineEvents:      120,
+			MaxIterations:             0,
+			MaxOutputTokens:           32768,
+			MaxAutoTurns:              0,
+			ContextMessages:           80,
+			ContextWindow:             1000000,
+			ToolResultChars:           24000,
+			AutoContinue:              true,
+			AutoContinueWait:          2,
+			TimelineWorkers:           3,
+			TimelineAssignments:       3,
+			TimelineEvents:            120,
+			TimelineBatchFailureLimit: 3,
 			// Initial exploration keeps its historical behavior by default,
 			// now with a five-minute soft budget instead of an unbounded pass.
 			TimelineBootstrapSeconds: 300,
@@ -746,6 +750,7 @@ func Validate(cfg Config) error {
 		{"streamRetryBudgetSeconds", cfg.Runtime.StreamRetryBudgetSeconds},
 		{"streamAttemptMaxSeconds", cfg.Runtime.StreamAttemptMaxSeconds},
 		{"timelineWorkerTimeoutSeconds", cfg.Runtime.TimelineWorkerTimeoutSeconds},
+		{"timelineBatchFailureLimit", cfg.Runtime.TimelineBatchFailureLimit},
 	}
 	for _, item := range values {
 		if item.value < 0 {
@@ -939,6 +944,9 @@ func normalize(cfg *Config) {
 	}
 	if cfg.Runtime.TimelineRunWallSeconds < 0 {
 		cfg.Runtime.TimelineRunWallSeconds = 0
+	}
+	if cfg.Runtime.TimelineBatchFailureLimit < 0 {
+		cfg.Runtime.TimelineBatchFailureLimit = 0
 	}
 	if cfg.Runtime.TimelineBootstrapSeconds < 0 {
 		cfg.Runtime.TimelineBootstrapSeconds = 0

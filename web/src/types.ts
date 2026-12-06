@@ -560,6 +560,8 @@ export interface TimelineFinding {
   /** Assignment that produced this fact, when the kernel recorded it. */
   sourceAssignmentId?: string;
   status: string;
+  /** Derived by the backend: no evidence-backed verification yet. */
+  unverified?: boolean;
 }
 
 export interface TimelineAssignment {

@@ -5,7 +5,7 @@ import {
 import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   TimelineAssignment, TimelineEvent, TimelineFinding, TimelineFrontier, TimelineOverview,
-  TimelineSearchResult,
+  TimelineOverviewCounts, TimelineSearchResult,
 } from "../types";
 import {
   assignmentPhase, assignmentRole, assignmentStatus, dayKey, dayLabel, eventKind, factKind, factRef,
@@ -61,6 +61,10 @@ function OverviewHeader({
 }) {
   const { goal, counts, activeAssignments, recentGoalCandidate } = overview;
   const state = goalState(goal);
+  const achieved = state === "achieved";
+  const assignmentsByStatus = counts.assignmentsByStatus ?? {};
+  const runningCount = assignmentsByStatus.running ?? activeAssignments.length;
+  const pendingCount = assignmentsByStatus.pending ?? Math.max(counts.openAssignments - runningCount, 0);
   return (
     <section className={`goal goal-${state}`}>
       <div className="goal-main">
@@ -82,9 +86,15 @@ function OverviewHeader({
         ) : null}
 
         <div className="overview-active">
-          <span className="overview-label">活跃 assignment · {activeAssignments.length}</span>
-          {activeAssignments.length === 0 ? (
-            <p className="overview-empty">当前没有运行中的 assignment。pending 队列见右侧 Frontier。</p>
+          <span className="overview-label">
+            活跃 assignment · {runningCount}{achieved ? "（收尾中）" : ""}
+          </span>
+          {runningCount === 0 ? (
+            <p className="overview-empty">
+              {achieved
+                ? "目标已达成，没有正在收尾的 assignment。"
+                : "当前没有运行中的 assignment。pending 队列见右侧 Frontier。"}
+            </p>
           ) : (
             <ul className="overview-active-list">
               {activeAssignments.map((assignment) => (
@@ -99,6 +109,11 @@ function OverviewHeader({
               ))}
             </ul>
           )}
+          {achieved && pendingCount > 0 ? (
+            <p className="overview-empty">
+              目标已达成，{pendingCount} 个未执行 pending assignment 已收起。
+            </p>
+          ) : null}
         </div>
 
         {recentGoalCandidate ? (
@@ -125,7 +140,11 @@ function OverviewHeader({
           </div>
           <div>
             <dt>queue</dt>
-            <dd>{counts.openAssignments}<em>open / {counts.assignments} total</em></dd>
+            <dd>
+              {achieved ? <span className="kv-note">已结束</span> : (
+                <>{counts.openAssignments}<em>open / {counts.assignments} total</em></>
+              )}
+            </dd>
           </div>
         </dl>
         <div className="goal-times">
@@ -354,6 +373,7 @@ function SearchPanel({
                         <Pill tone={meta.tone}>{meta.label}</Pill>
                         <span className="search-hit-main">
                           <strong>{truncate(findingHeadline(finding), 96)}</strong>
+                          {finding.unverified ? <span className="tag-unverified">未验证</span> : null}
                           <em>
                             {finding.actor || "kernel"} · {status.label}
                             {finding.target ? ` · ${truncate(finding.target, 36)}` : ""}
@@ -466,19 +486,27 @@ function AssignmentRow({
 }
 
 function FrontierRail({
-  frontier, onSelectAssignment, onSelectFinding,
+  frontier, counts, goalAchieved, onSelectAssignment, onSelectFinding,
 }: {
   frontier: TimelineFrontier;
+  counts: TimelineOverviewCounts;
+  goalAchieved: boolean;
   onSelectAssignment: (assignment: TimelineAssignment) => void;
   onSelectFinding: (finding: TimelineFinding) => void;
 }) {
   const assignmentGroups = useMemo(
-    () => ["running", "pending"].map((status) => ({
-      status,
-      rows: frontier.assignments.filter((item) => item.status === status),
-    })).filter((group) => group.rows.length > 0),
-    [frontier.assignments],
+    () => ["running", "pending"]
+      .filter((status) => !(goalAchieved && status === "pending"))
+      .map((status) => ({
+        status,
+        rows: frontier.assignments.filter((item) => item.status === status),
+      })).filter((group) => group.rows.length > 0),
+    [frontier.assignments, goalAchieved],
   );
+  const runningVisible = frontier.assignments.filter((item) => item.status === "running").length;
+  const assignmentsByStatus = counts.assignmentsByStatus ?? {};
+  const runningTotal = assignmentsByStatus.running ?? runningVisible;
+  const pendingTotal = assignmentsByStatus.pending ?? Math.max(counts.openAssignments - runningTotal, 0);
   const findingGroups = useMemo(
     () => ["open", "confirmed", "rejected"].map((status) => ({
       status,
@@ -493,20 +521,28 @@ function FrontierRail({
         <header className="aside-head">
           <h3>Frontier · 待处理</h3>
           <span className="aside-count">
-            {frontier.assignments.length}/{frontier.counts.openAssignments} open
+            {goalAchieved
+              ? `${runningTotal} 个正在收尾`
+              : `${frontier.assignments.length}/${frontier.counts.openAssignments} open`}
           </span>
         </header>
         {frontier.bounds.assignmentsTruncated ? (
           <p className="truncation-note">只显示最新 {frontier.bounds.assignmentLimit} 条 open assignment，队列已截断。</p>
         ) : null}
         {assignmentGroups.length === 0 ? (
-          <p className="aside-empty">没有 pending / running assignment。点顶部 Run 让 kernel 继续规划。</p>
+          <p className="aside-empty">
+            {goalAchieved && runningTotal > 0
+              ? `列表已截断，仍有 ${runningTotal} 个正在收尾。`
+              : goalAchieved
+                ? "目标已达成，没有正在收尾的 assignment。"
+                : "没有 pending / running assignment。点顶部 Run 让 kernel 继续规划。"}
+          </p>
         ) : (
           assignmentGroups.map((group) => (
             <div key={group.status} className="frontier-group">
               <div className="frontier-group-head">
                 <span className={`status-dot status-${assignmentStatus(group.status).tone}`} aria-hidden />
-                <span>{assignmentStatus(group.status).label}</span>
+                <span>{assignmentStatus(group.status).label}{goalAchieved && group.status === "running" ? "（收尾中）" : ""}</span>
                 <em>{group.rows.length}</em>
               </div>
               <ul className="assign-list">
@@ -517,6 +553,11 @@ function FrontierRail({
             </div>
           ))
         )}
+        {goalAchieved && pendingTotal > 0 ? (
+          <p className="aside-empty">
+            目标已达成，{pendingTotal} 个未执行 pending assignment 已收起。
+          </p>
+        ) : null}
       </section>
 
       <section className="aside-block">
@@ -548,6 +589,7 @@ function FrontierRail({
                         <button className="finding-mini" onClick={() => onSelectFinding(finding)} title={findingHeadline(finding)}>
                           <span className="finding-mini-top">
                             <span className={`kind-tag kind-${kind.tone}`}>{kind.label}</span>
+                            {finding.unverified ? <span className="tag-unverified">未验证</span> : null}
                             {fact ? <em className="finding-mini-fact" title={fact.hint}>{fact.label}</em> : null}
                             <span className="finding-mini-status">{shortTime(finding.ts)}</span>
                           </span>
@@ -724,6 +766,8 @@ export default function TimelineView({
           <aside className="aside">
             <FrontierRail
               frontier={frontier}
+              counts={overview.counts}
+              goalAchieved={overview.goal.status === "achieved"}
               onSelectAssignment={onSelectAssignment}
               onSelectFinding={onSelectFinding}
             />

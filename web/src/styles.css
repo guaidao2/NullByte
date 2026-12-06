@@ -436,6 +436,15 @@ a { color: inherit; }
   color: var(--ink-3);
   text-transform: uppercase;
 }
+.tag-unverified {
+  display: inline-flex; align-items: center;
+  font-size: 10px; font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  white-space: nowrap;
+}
 .kind-good { background: var(--good-soft); color: var(--good); }
 .kind-warn { background: var(--warn-soft); color: var(--warn); }
 .kind-bad { background: var(--bad-soft); color: var(--bad); }
