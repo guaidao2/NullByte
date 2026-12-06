@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { eventsUpToGoalAchieved, findingDetail, findingHeadline } from "./format.ts";
+import { canCancelRun, cancelActionsLocked, eventsUpToGoalAchieved, findingDetail, findingHeadline, runActionsLocked } from "./format.ts";
 
 test("unverified findings strip the backend marker once", () => {
   const finding = {
@@ -90,4 +90,52 @@ test("an inconsistent achieved status after a reopen does not hide events", () =
     { id: "e1", kind: "message" },
   ];
   assert.deepEqual(eventsUpToGoalAchieved(events, true), events);
+});
+
+test("an active run can always be canceled even with no open or busy work", () => {
+  assert.equal(canCancelRun("active", 0, null), true);
+  assert.equal(canCancelRun("active", 0, undefined), true);
+});
+
+test("paused, achieved, and stalled runs hide the cancel action", () => {
+  assert.equal(canCancelRun("paused", 3, "run"), false);
+  assert.equal(canCancelRun("achieved", 3, "run"), false);
+  assert.equal(canCancelRun("stalled", 3, "run"), false);
+});
+
+test("unknown status keeps the legacy open-work condition", () => {
+  assert.equal(canCancelRun(undefined, 1, null), true);
+  assert.equal(canCancelRun(undefined, 0, "run"), false);
+  assert.equal(canCancelRun(undefined, 0, null), false);
+});
+
+test("cancel stays available while a run or other action is executing", () => {
+  assert.equal(canCancelRun("active", 0, "run"), true);
+  assert.equal(canCancelRun("active", 0, "rename"), true);
+  assert.equal(canCancelRun("active", 0, "export"), true);
+});
+
+test("an active run hides cancel while cancel/delete is already in flight", () => {
+  assert.equal(canCancelRun("active", 0, "cancel"), false);
+  assert.equal(canCancelRun("active", 0, "delete"), false);
+  assert.equal(canCancelRun("active", 0, null, true), false);
+  assert.equal(canCancelRun("active", 0, null, false, true), false);
+});
+
+test("the shared action lock covers every operation state", () => {
+  assert.equal(runActionsLocked("run", false), true);
+  assert.equal(runActionsLocked("rename", false), true);
+  assert.equal(runActionsLocked("export", false), true);
+  assert.equal(runActionsLocked("cancel", false), true);
+  assert.equal(runActionsLocked(null, true), true);
+  assert.equal(runActionsLocked(null, false, true), true);
+  assert.equal(runActionsLocked(null, false), false);
+});
+
+test("cancel lock ignores a running action", () => {
+  assert.equal(cancelActionsLocked("run", false), false);
+  assert.equal(cancelActionsLocked("rename", false), false);
+  assert.equal(cancelActionsLocked("cancel", false), true);
+  assert.equal(cancelActionsLocked(null, true), true);
+  assert.equal(cancelActionsLocked(null, false, true), true);
 });

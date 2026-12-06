@@ -10,7 +10,7 @@ import TimelineView from "./components/TimelineView";
 import WarRoomView from "./components/WarRoomView";
 import { Btn, EmptyState, Toast } from "./components/ui";
 import { api, ApiError } from "./lib/api";
-import { goalState } from "./lib/format";
+import { canCancelRun, cancelActionsLocked, goalState, runActionsLocked } from "./lib/format";
 import type {
   AppConfig, AuthStatus, MCPStatus, RunSummary, TimelineEvent, TimelineFinding, TimelineFrontier,
   TimelineOverview, TimelineRecordDetail, TimelineSubEvent, TimelineSubtimelineMeta, TeamMessageView,
@@ -120,7 +120,9 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
-  const [busy, setBusy] = useState<"run" | "cancel" | "reopen" | null>(null);
+  const [busy, setBusy] = useState<"run" | "cancel" | "reopen" | "rename" | "export" | null>(null);
+  const [cancelBusy, setCancelBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
   const [elapsed, setElapsed] = useState(0);
 
   const [view, setView] = useState<View>("timeline");
@@ -146,6 +148,10 @@ export default function App() {
 
   const activeRef = useRef<string | null>(null);
   activeRef.current = activeRunId;
+  // Synchronous gate for the four run-level actions: React state updates are
+  // async, so two clicks in the same tick could otherwise both pass the guard.
+  const actionLockRef = useRef(false);
+  const cancelLockRef = useRef(false);
   const loadSeq = useRef(0);
   const detailSeq = useRef(0);
   const [healthDown, setHealthDown] = useState(false);
@@ -481,7 +487,8 @@ export default function App() {
   }, []);
 
   async function runAgent() {
-    if (!activeRunId) return;
+    if (!activeRunId || actionLockRef.current || actionLocked) return;
+    actionLockRef.current = true;
     const id = activeRunId;
     setBusy("run");
     setBusyRunId(id);
@@ -500,21 +507,28 @@ export default function App() {
     } catch (err) {
       setActionError(messageOf(err));
     } finally {
+      actionLockRef.current = false;
       setBusy(null);
       setBusyRunId(null);
     }
   }
 
   async function cancelRun() {
-    if (!activeRunId) return;
+    if (!activeRunId || cancelLockRef.current || cancelActionsLocked(busy, deleting, cancelBusy)) return;
+    cancelLockRef.current = true;
+    const id = activeRunId;
     setActionError("");
+    setCancelBusy(true);
     try {
-      const result = await api.timelineCancel(activeRunId);
-      await loadConsole(activeRunId);
+      const result = await api.timelineCancel(id);
+      if (activeRef.current === id) await loadConsole(id);
       await refreshRuns();
       notify("info", `已停止 ${result.canceled} 个未完成 assignment`);
     } catch (err) {
       setActionError(messageOf(err));
+    } finally {
+      cancelLockRef.current = false;
+      setCancelBusy(false);
     }
   }
 
@@ -527,7 +541,8 @@ export default function App() {
   }
 
   async function reopenGoal(reason: string) {
-    if (!activeRunId) return;
+    if (!activeRunId || actionLockRef.current || actionLocked) return;
+    actionLockRef.current = true;
     const id = activeRunId;
     setBusy("reopen");
     setBusyRunId(id);
@@ -538,24 +553,39 @@ export default function App() {
       setReopenOpen(false);
       notify("info", "目标已重开，纠错记录已写入时间线");
     } finally {
+      actionLockRef.current = false;
       setBusy(null);
       setBusyRunId(null);
     }
   }
 
   async function renameRun(title: string) {
-    if (!activeRunId) return;
-    await api.renameRun(activeRunId, title);
-    await refreshRuns();
-    setRenameOpen(false);
-    notify("info", "Run 已重命名");
+    if (!activeRunId || actionLockRef.current || actionLocked) return;
+    const id = activeRunId;
+    actionLockRef.current = true;
+    setBusy("rename");
+    setBusyRunId(id);
+    try {
+      await api.renameRun(id, title);
+      await refreshRuns();
+      setRenameOpen(false);
+      notify("info", "Run 已重命名");
+    } catch (err) {
+      setActionError(messageOf(err));
+    } finally {
+      actionLockRef.current = false;
+      setBusy(null);
+      setBusyRunId(null);
+    }
   }
 
   async function deleteRun() {
-    if (!activeRunId) return;
+    if (!activeRunId || actionLockRef.current || actionLocked) return;
     if (!window.confirm("删除这个 run？时间线、findings、assignments 都会一起删除。")) return;
+    actionLockRef.current = true;
     const id = activeRunId;
     setActionError("");
+    setDeleting(true);
     try {
       await api.deleteRun(id);
       const list = await refreshRuns();
@@ -571,18 +601,25 @@ export default function App() {
       notify("info", "Run 已删除");
     } catch (err) {
       setActionError(messageOf(err));
+    } finally {
+      actionLockRef.current = false;
+      setDeleting(false);
     }
   }
 
   async function exportRun(scope: "timeline" | "full" = "timeline") {
-    if (!activeRunId) return;
+    if (!activeRunId || actionLockRef.current || actionLocked) return;
+    const id = activeRunId;
+    actionLockRef.current = true;
+    setBusy("export");
+    setBusyRunId(id);
     setActionError("");
     try {
-      const blob = await api.exportRun(activeRunId, scope);
+      const blob = await api.exportRun(id, scope);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement("a");
       anchor.href = url;
-      anchor.download = `nullbyte-${activeRunId}${scope === "full" ? "-full" : ""}.json`;
+      anchor.download = `nullbyte-${id}${scope === "full" ? "-full" : ""}.json`;
       anchor.style.display = "none";
       document.body.appendChild(anchor);
       anchor.click();
@@ -591,6 +628,10 @@ export default function App() {
       notify("info", scope === "full" ? "已导出完整会话归档" : "已导出主时间线");
     } catch (err) {
       setActionError(messageOf(err));
+    } finally {
+      actionLockRef.current = false;
+      setBusy(null);
+      setBusyRunId(null);
     }
   }
 
@@ -635,6 +676,8 @@ export default function App() {
   const railHealth: "ok" | "down" | "unknown" = healthDown ? "down" : health ? "ok" : "unknown";
   const activeBusy = busy && busyRunId === activeRunId ? busy : null;
   const busyElsewhere = Boolean(busy && busyRunId !== activeRunId);
+  const actionLocked = runActionsLocked(busy, deleting, cancelBusy);
+  const cancelLocked = cancelActionsLocked(busy, deleting, cancelBusy);
 
   const subtimelineView: SubtimelineView | null = subtimeline
     ? { ...subtimeline, live: detail?.assignment?.status === "running" }
@@ -674,6 +717,7 @@ export default function App() {
           running={Boolean(activeRun?.running)}
           busy={activeBusy}
           busyElsewhere={busyElsewhere}
+          locked={actionLocked}
           elapsedSeconds={elapsed}
           onRun={() => void runAgent()}
           onCancel={() => void cancelRun()}
@@ -686,7 +730,14 @@ export default function App() {
           onOpenRail={() => setRailOpen(true)}
           showRailButton={!railOpen}
           canReopen={Boolean(consoleData && consoleData.overview.goal.status === "achieved")}
-          canCancel={(consoleData?.overview.counts.openAssignments ?? 0) > 0 || activeBusy === "run"}
+          canCancel={canCancelRun(
+            activeRun?.status,
+            consoleData?.overview.counts.openAssignments ?? 0,
+            activeBusy,
+            deleting,
+            cancelBusy,
+          )}
+          cancelLocked={cancelLocked}
         />
 
         {view === "timeline" ? (

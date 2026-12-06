@@ -132,15 +132,17 @@ export function Rail({
 // -------------------------------------------------------------------- topbar
 
 export function TopBar({
-  run, goalLabel, goalTone, running, busy, busyElsewhere, elapsedSeconds, onRun, onCancel, onReopen, onRefresh,
+  run, goalLabel, goalTone, running, busy, busyElsewhere, locked, cancelLocked, elapsedSeconds, onRun, onCancel, onReopen, onRefresh,
   onOpenRail, showRailButton, canReopen, canCancel, onRename, onExportTimeline, onExportFull, onDelete,
 }: {
   run: RunSummary | null;
   goalLabel: string;
   goalTone: "achieved" | "reopened" | "open";
   running: boolean;
-  busy: "run" | "cancel" | "reopen" | null;
+  busy: "run" | "cancel" | "reopen" | "rename" | "export" | null;
   busyElsewhere: boolean;
+  locked: boolean;
+  cancelLocked: boolean;
   elapsedSeconds: number;
   onRun: () => void;
   onCancel: () => void;
@@ -179,17 +181,17 @@ export function TopBar({
       </div>
       <div className="topbar-actions">
         <div className="run-menu">
-          <IconBtn label="更多 run 操作" onClick={() => setMenuOpen((value) => !value)}><Ellipsis size={15} /></IconBtn>
+          <IconBtn label="更多 run 操作" disabled={locked} onClick={() => setMenuOpen((value) => !value)}><Ellipsis size={15} /></IconBtn>
           {menuOpen ? (
             <div className="run-menu-panel">
-              <button disabled={!run} onClick={() => { setMenuOpen(false); onRename(); }}>
+              <button disabled={!run || locked} onClick={() => { setMenuOpen(false); onRename(); }}>
                 <Pencil size={14} /> 重命名
               </button>
-              <button disabled={!run} onClick={() => { setMenuOpen(false); onExportTimeline(); }}>
+              <button disabled={!run || locked} onClick={() => { setMenuOpen(false); onExportTimeline(); }}>
                 <Download size={14} /> 导出主时间线
               </button>
               <button
-                disabled={!run || !run.sessionArchive}
+                disabled={!run || locked || !run.sessionArchive}
                 title={run?.sessionArchive
                   ? "DB 主数据 + 原始会话 + 作战室消息（含私聊）+ 私有证据；不含其他 workspace 文件。运行中的 run 需先停止再导出完整归档"
                   : "该 run 未启用完整会话归档"}
@@ -197,7 +199,7 @@ export function TopBar({
               >
                 <Download size={14} /> 导出完整会话（比赛）
               </button>
-              <button className="danger" disabled={!run} onClick={() => { setMenuOpen(false); onDelete(); }}>
+              <button className="danger" disabled={!run || locked} onClick={() => { setMenuOpen(false); onDelete(); }}>
                 <Trash2 size={14} /> 删除 run
               </button>
             </div>
@@ -207,7 +209,7 @@ export function TopBar({
         <Btn
           icon={<Square size={13} />}
           onClick={onCancel}
-          disabled={!canCancel}
+          disabled={cancelLocked || !canCancel}
           title="停止当前 run，取消所有 pending / running assignment"
         >
           取消
@@ -217,7 +219,7 @@ export function TopBar({
           icon={<Play size={14} />}
           busy={busy === "run"}
           onClick={onRun}
-          disabled={!run || busy !== null || busyElsewhere}
+          disabled={locked || !run || busy !== null || busyElsewhere}
           title="让 kernel 持续运行，直到目标完成、没有可做工作或你停止"
         >
           {busy === "run" ? "推进中" : "Run"}
@@ -226,7 +228,7 @@ export function TopBar({
           icon={<RotateCcw size={14} />}
           busy={busy === "reopen"}
           onClick={onReopen}
-          disabled={!canReopen}
+          disabled={locked || !canReopen}
           title={canReopen ? "对已达成的目标做一次纠错重开" : "只有已达成且未被重开的目标可以重开"}
         >
           重开

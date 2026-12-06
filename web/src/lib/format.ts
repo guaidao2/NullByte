@@ -1,6 +1,43 @@
 // Presentation helpers for the evidence-native UI.
 // Everything here is pure formatting: no data fetching, no state.
 
+/** A live run can always be canceled, even when it currently has no open
+ * assignment and no worker call is busy (planner-only phase). Paused/achieved/
+ * stalled runs are terminal from the UI's point of view. Unknown/loading status
+ * falls back to the historical open-work/busy conditions. */
+/** One operation lock for Run/Reopen/Delete/Rename/Export. Cancel has its own
+ * lock so it can interrupt a running run without being blocked by busy="run". */
+export function runActionsLocked(
+  busy: string | null | undefined,
+  deleting: boolean,
+  cancelBusy = false,
+): boolean {
+  return (busy !== null && busy !== undefined) || deleting || cancelBusy;
+}
+
+/** Cancel only competes with another cancel or a delete; a running run is
+ * exactly when the operator is allowed to cancel it. */
+export function cancelActionsLocked(
+  busy: string | null | undefined,
+  deleting: boolean,
+  cancelBusy = false,
+): boolean {
+  return cancelBusy || busy === "cancel" || busy === "delete" || deleting;
+}
+
+export function canCancelRun(
+  status: string | undefined,
+  openAssignments: number,
+  busy: string | null | undefined,
+  deleting = false,
+  cancelBusy = false,
+): boolean {
+  if (cancelActionsLocked(busy, deleting, cancelBusy)) return false;
+  if (status === "active") return true;
+  if (status === "paused" || status === "achieved" || status === "stalled") return false;
+  return openAssignments > 0;
+}
+
 export function shortTime(value: string): string {
   if (!value) return "";
   const date = new Date(value);
