@@ -61,3 +61,22 @@ func TestRuntimeBudgetHelpersMatchCLIContract(t *testing.T) {
 		t.Fatal("bootstrap 0 must disable initial exploration")
 	}
 }
+
+func TestConcludeStepsDefaultAndValidation(t *testing.T) {
+	cfg := Default()
+	if cfg.Runtime.TimelineConcludeSteps != 0 {
+		t.Fatalf("conclude steps default = %d, want 0 (unlimited)", cfg.Runtime.TimelineConcludeSteps)
+	}
+	cfg.Runtime.TimelineConcludeSteps = 200
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("200 steps rejected: %v", err)
+	}
+	cfg.Runtime.TimelineConcludeSteps = 201
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("201 steps must be accepted as an explicit cap: %v", err)
+	}
+	cfg.Runtime.TimelineConcludeSteps = -1
+	if err := Validate(cfg); err == nil {
+		t.Fatal("negative conclude steps should be rejected")
+	}
+}

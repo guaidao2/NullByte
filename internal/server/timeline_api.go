@@ -117,6 +117,7 @@ func (s *Server) timelineWorker(run store.Run, provider llm.Provider, model stri
 	worker := &timeline.ProcessWorker{
 		ConfigPath: config.Path(), DataDir: cfg.DataDir, Workspace: workspace,
 		Dir: workspace, WorkerID: "api-worker", Timeout: cfg.Runtime.WorkerHardTimeout(),
+		ConcludeSteps: cfg.Runtime.TimelineConcludeSteps,
 	}
 	if run.SessionArchive {
 		archiveDir := timeline.SessionArchiveDir(cfg.DataDir, run.ID)

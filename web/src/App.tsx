@@ -786,7 +786,6 @@ export default function App() {
           <SystemView
             health={health}
             config={config}
-            mcp={mcp}
             auth={auth}
             theme={theme}
             onTheme={setTheme}

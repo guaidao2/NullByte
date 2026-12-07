@@ -361,6 +361,8 @@ export interface AppConfig {
     timelineAssignmentHardSeconds: number;
     /** Whole-run wall clock in seconds; 0 = no run cap. */
     timelineRunWallSeconds: number;
+    /** Cap on conclude's read-only tool steps; 0 = no step cap. */
+    timelineConcludeSteps: number;
     /** Initial exploration budget in seconds; 0 = exploration off. */
     timelineBootstrapSeconds: number;
     /** Planner read-loop wall clock in seconds; 0 = no wall clock. */

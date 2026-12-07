@@ -128,6 +128,10 @@ type RuntimeConfig struct {
 	// TimelineBatchFailureLimit stops a run after this many consecutive
 	// all-failed batches. 0 means no limit. Default 3.
 	TimelineBatchFailureLimit int `json:"timelineBatchFailureLimit"`
+	// TimelineConcludeSteps caps conclude's read-only tool rounds. 0 means no
+	// round limit (the conclusion is bounded by ConcludeTimeout); >0 forces a
+	// tool-less final summary after that many tool rounds.
+	TimelineConcludeSteps int `json:"timelineConcludeSteps"`
 	// TimelineWorkerTimeoutSeconds is a hard child-process budget. Zero (the
 	// default) means no handler-side deadline: only an external cancel stops a
 	// worker. Set it only when a platform needs an explicit bound.
@@ -751,6 +755,7 @@ func Validate(cfg Config) error {
 		{"streamAttemptMaxSeconds", cfg.Runtime.StreamAttemptMaxSeconds},
 		{"timelineWorkerTimeoutSeconds", cfg.Runtime.TimelineWorkerTimeoutSeconds},
 		{"timelineBatchFailureLimit", cfg.Runtime.TimelineBatchFailureLimit},
+		{"timelineConcludeSteps", cfg.Runtime.TimelineConcludeSteps},
 	}
 	for _, item := range values {
 		if item.value < 0 {
@@ -947,6 +952,9 @@ func normalize(cfg *Config) {
 	}
 	if cfg.Runtime.TimelineBatchFailureLimit < 0 {
 		cfg.Runtime.TimelineBatchFailureLimit = 0
+	}
+	if cfg.Runtime.TimelineConcludeSteps < 0 {
+		cfg.Runtime.TimelineConcludeSteps = 0
 	}
 	if cfg.Runtime.TimelineBootstrapSeconds < 0 {
 		cfg.Runtime.TimelineBootstrapSeconds = 0

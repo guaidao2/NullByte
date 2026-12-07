@@ -85,6 +85,13 @@ type Provider interface {
 	Chat(ctx context.Context, req Request) (Response, error)
 }
 
+// ToolProvider marks a backend that can accept tool definitions and emit tool
+// calls. Callers use it to choose a tool-using path over a single-shot fallback.
+type ToolProvider interface {
+	Provider
+	SupportsToolCalling() bool
+}
+
 // StreamProvider is an optional token-level streaming backend.
 type StreamProvider interface {
 	Provider

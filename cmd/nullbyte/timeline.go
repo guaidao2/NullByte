@@ -136,7 +136,8 @@ func runTimeline(args []string) {
 		// deprecated timelineWorkerTimeoutSeconds is only a fallback. The
 		// server uses the same RuntimeConfig method, so CLI and server cannot
 		// disagree.
-		Timeout: cfg.Runtime.WorkerHardTimeout(),
+		Timeout:       cfg.Runtime.WorkerHardTimeout(),
+		ConcludeSteps: cfg.Runtime.TimelineConcludeSteps,
 	}
 	var plannerArchive agent.Archive
 	if run.SessionArchive {

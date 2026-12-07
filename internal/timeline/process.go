@@ -81,6 +81,8 @@ type WorkerTaskFile struct {
 	Conclude bool `json:"conclude,omitempty"`
 	// Failure is the parent-side error that triggered conclude.
 	Failure string `json:"failure,omitempty"`
+	// ConcludeSteps caps conclude's read-only tool rounds. 0 means no cap.
+	ConcludeSteps int `json:"concludeSteps,omitempty"`
 	// Observations is the bounded subtimeline tail the parent collected before
 	// starting a conclude child. It is in the task file because a conclusion is
 	// a brand-new process: without it the model sees only WorkerInput and the
@@ -130,6 +132,8 @@ type ProcessWorker struct {
 	// stopped by an external cancel (user stop, platform round end). The
 	// server sets it from the runtime hard-timeout knobs.
 	Timeout time.Duration
+	// ConcludeSteps is passed to conclude children; 0 means no round cap.
+	ConcludeSteps int
 	// Env is appended to the inherited environment.
 	Env []string
 	// Args builds the child arguments for one task. Nil uses the shipped
@@ -176,8 +180,9 @@ func (p *ProcessWorker) run(ctx context.Context, input WorkerInput, conclude boo
 	task, err := json.Marshal(WorkerTaskFile{
 		ConfigPath: p.ConfigPath, DataDir: p.DataDir, Workspace: p.Workspace,
 		WorkerID: p.WorkerID, ArchiveToStdout: runArchive != nil, Conclude: conclude, Failure: failure,
-		Observations: input.Observations,
-		EventLog:     eventsPath, Input: input,
+		ConcludeSteps: p.ConcludeSteps,
+		Observations:  input.Observations,
+		EventLog:      eventsPath, Input: input,
 	})
 	if err != nil {
 		return WorkerResult{}, fmt.Errorf("timeline: encode worker task: %w", err)

@@ -1344,9 +1344,20 @@ a { color: inherit; }
 
 .system-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(268px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
   margin-top: 24px;
+  align-items: start;
+}
+.system-card-model { order: 1; }
+.system-card-scheduler { order: 2; }
+.system-card-auth { order: 3; }
+.system-card-kernel { order: 4; }
+.system-card-appearance { order: 5; }
+.system-contract { order: 6; grid-column: 1 / -1; }
+@media (max-width: 1100px) {
+  .system-grid { grid-template-columns: minmax(0, 1fr); }
+  .system-contract { grid-column: auto; }
 }
 .system-card {
   border: 1px solid var(--line);

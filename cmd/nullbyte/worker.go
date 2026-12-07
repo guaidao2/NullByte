@@ -150,9 +150,10 @@ func runTimelineWorker(args []string) {
 	worker := &timeline.AgentWorker{
 		Store: st, TimelineStore: tstore, Config: cfg, Provider: provider, Model: model,
 		Gate: policy.New(st, cfg), MaxIterations: *maxIterations, Sink: sink,
-		ToolEvents: toolEvents,
-		Context:    server.WorkerPrompt(st, run),
-		Archive:    archive,
+		ConcludeSteps: task.ConcludeSteps,
+		ToolEvents:    toolEvents,
+		Context:       server.WorkerPrompt(st, run),
+		Archive:       archive,
 		Tools: func(store.Run, string) *tool.Registry {
 			return server.WorkerTools(cfg, mcpMgr)
 		},

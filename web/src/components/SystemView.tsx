@@ -1,13 +1,12 @@
-import { Cpu, Database, FolderTree, Lock, LogOut, Moon, Plug, Sparkles, Sun } from "lucide-react";
+import { Cpu, Database, FolderTree, Lock, LogOut, Moon, Sparkles, Sun } from "lucide-react";
 import { useEffect, useState } from "react";
-import type { AppConfig, AuthStatus, MCPStatus, ProviderConfig } from "../types";
+import type { AppConfig, AuthStatus, ProviderConfig } from "../types";
 import { api } from "../lib/api";
 import { Btn, Mono } from "./ui";
 
 type Props = {
   health: { version: string; uptimeSeconds: number } | null;
   config: AppConfig | null;
-  mcp: MCPStatus[];
   auth: AuthStatus | null;
   theme: "light" | "dark";
   onTheme: (theme: "light" | "dark") => void;
@@ -39,9 +38,8 @@ const endpoints = [
   { method: "POST", path: "/api/runs/{id}/timeline/hint", note: "写入一条人工提示：只影响方向、不作为证据，立即唤醒 planner，并投递到运行中 worker 的下一轮 inbox" },
 ];
 
-export default function SystemView({ health, config, mcp, auth, theme, onTheme, onLogout, onSave }: Props) {
+export default function SystemView({ health, config, auth, theme, onTheme, onLogout, onSave }: Props) {
   const provider = config?.providers.find((item) => item.id === config.activeProvider) ?? config?.providers[0] ?? null;
-  const online = mcp.filter((server) => server.state === "ready" || server.state === "online").length;
   const [draft, setDraft] = useState<ProviderConfig>(provider ?? {
     id: "default", kind: "openai", baseUrl: "", apiKey: "", model: "",
   });
@@ -56,6 +54,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
     softSeconds: config?.runtime.timelineAssignmentSoftSeconds ?? 0,
     hardSeconds: config?.runtime.timelineAssignmentHardSeconds ?? 0,
     wallSeconds: config?.runtime.timelineRunWallSeconds ?? 0,
+    concludeSteps: config?.runtime.timelineConcludeSteps ?? 0,
     bootstrapSeconds: config?.runtime.timelineBootstrapSeconds ?? 300,
     plannerReadSeconds: config?.runtime.plannerReadSeconds ?? 120,
     streamFirstTokenSeconds: config?.runtime.streamFirstTokenSeconds ?? 60,
@@ -90,6 +89,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
       softSeconds: config.runtime.timelineAssignmentSoftSeconds ?? 0,
       hardSeconds: config.runtime.timelineAssignmentHardSeconds ?? 0,
       wallSeconds: config.runtime.timelineRunWallSeconds ?? 0,
+      concludeSteps: config.runtime.timelineConcludeSteps ?? 0,
       bootstrapSeconds: config.runtime.timelineBootstrapSeconds ?? 300,
       plannerReadSeconds: config.runtime.plannerReadSeconds ?? 120,
       streamFirstTokenSeconds: config.runtime.streamFirstTokenSeconds ?? 60,
@@ -103,6 +103,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
     config?.runtime.timelineEvents, config?.runtime.timelineAssignmentSoftSeconds,
     config?.runtime.timelineAssignmentHardSeconds, config?.runtime.timelineRunWallSeconds,
     config?.runtime.timelineBootstrapSeconds, config?.runtime.plannerReadSeconds,
+    config?.runtime.timelineConcludeSteps,
     config?.runtime.streamFirstTokenSeconds, config?.runtime.streamIdleSeconds,
     config?.runtime.streamMaxRetries, config?.runtime.streamRetryBudgetSeconds,
     config?.runtime.streamAttemptMaxSeconds,
@@ -173,6 +174,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
           timelineAssignmentSoftSeconds: scheduler.softSeconds,
           timelineAssignmentHardSeconds: scheduler.hardSeconds,
           timelineRunWallSeconds: scheduler.wallSeconds,
+          timelineConcludeSteps: scheduler.concludeSteps,
           timelineBootstrapSeconds: scheduler.bootstrapSeconds,
           plannerReadSeconds: scheduler.plannerReadSeconds,
           streamFirstTokenSeconds: scheduler.streamFirstTokenSeconds,
@@ -221,13 +223,13 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
             <div className="eyebrow-row"><span className="eyebrow">SYSTEM</span></div>
             <h1>运行环境</h1>
             <p className="records-lede">
-              这个界面只做一件事：把 kernel 的时间线呈现成可读的叙事。模型、MCP、调度都在这里核对。
+              这个界面只做一件事：把 kernel 的时间线呈现成可读的叙事。模型、调度和访问控制都在这里核对。
             </p>
           </div>
         </header>
 
         <div className="system-grid">
-          <section className="system-card">
+          <section className="system-card system-card-kernel">
             <header><Cpu size={14} aria-hidden /><h3>Kernel</h3></header>
             <dl>
               <div><dt>版本</dt><dd>{health ? <Mono>v{health.version}</Mono> : "—"}</dd></div>
@@ -238,7 +240,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
             </dl>
           </section>
 
-          <section className="system-card">
+          <section className="system-card system-card-model">
             <header><Database size={14} aria-hidden /><h3>模型</h3></header>
             <dl>
               <div><dt>当前 provider</dt><dd><Mono>{provider?.id || "未配置"}</Mono></dd></div>
@@ -251,7 +253,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
             </dl>
           </section>
 
-          <section className="system-card">
+          <section className="system-card system-card-model">
             <header><Database size={14} aria-hidden /><h3>模型配置</h3></header>
             <div className="system-form">
               <div className="field">
@@ -332,7 +334,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
             </div>
           </section>
 
-          <section className="system-card">
+          <section className="system-card system-card-auth">
             <header><Lock size={14} aria-hidden /><h3>访问控制</h3></header>
             <dl>
               <div><dt>登录</dt><dd>{auth?.enabled ? "已启用" : "未启用"}</dd></div>
@@ -376,7 +378,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
             </div>
           </section>
 
-          <section className="system-card">
+          <section className="system-card system-card-scheduler">
             <header><Cpu size={14} aria-hidden /><h3>调度</h3></header>
             <div className="system-form">
               <div className="field">
@@ -422,8 +424,14 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
                 <p className="field-hint">整条 run 的上限；到点会暂停并记录，0 = 不设。</p>
               </div>
               <div className="field">
-                <label htmlFor="timeline-bootstrap">初始探索</label>
-                <div className="hint-row">
+                <label htmlFor="timeline-conclude-steps">总结工具轮次</label>
+                <input id="timeline-conclude-steps" className="input" type="number" min={0}
+                  value={scheduler.concludeSteps}
+                  onChange={(event) => setScheduler({ ...scheduler, concludeSteps: Number(event.target.value) })} />
+                <p className="field-hint">conclude 的只读 timeline 工具最多跑几轮；0 = 不限制，仅受总结超时约束。</p>
+              </div>
+              <div className="field">
+                <label htmlFor="timeline-bootstrap">初始探索</label>                <div className="hint-row">
                   <label className="kv-note" style={{ display: "flex", gap: 6, alignItems: "center" }}>
                     <input type="checkbox" checked={scheduler.bootstrapSeconds > 0}
                       onChange={(event) => setScheduler({ ...scheduler, bootstrapSeconds: event.target.checked ? 300 : 0 })} />
@@ -480,25 +488,7 @@ export default function SystemView({ health, config, mcp, auth, theme, onTheme, 
             </div>
           </section>
 
-          <section className="system-card">
-            <header><Plug size={14} aria-hidden /><h3>能力</h3></header>
-            <dl>
-              <div><dt>MCP 在线</dt><dd>{mcp.length ? `${online} / ${mcp.length}` : "未接入"}</dd></div>
-            </dl>
-            {mcp.length > 0 ? (
-              <ul className="system-mcp">
-                {mcp.slice(0, 6).map((server) => (
-                  <li key={server.id}>
-                    <span className={`status-dot status-${server.state === "ready" || server.state === "online" ? "good" : "muted"}`} aria-hidden />
-                    <span>{server.id}</span>
-                    <em>{server.tools} tools</em>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-          </section>
-
-          <section className="system-card">
+          <section className="system-card system-card-appearance">
             <header><Sparkles size={14} aria-hidden /><h3>外观</h3></header>
             <div className="theme-row">
               <button className={`theme-choice ${theme === "light" ? "is-on" : ""}`} onClick={() => onTheme("light")}>

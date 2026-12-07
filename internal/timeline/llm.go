@@ -393,6 +393,8 @@ type AgentWorker struct {
 	Sink          agent.Sink
 	MaxIterations int
 	MaxToolChars  int
+	// ConcludeSteps caps conclude's read-only tool rounds. 0 means no cap.
+	ConcludeSteps int
 	// Context is run-specific context (project scope) appended to the fixed
 	// worker prompt.
 	Context string
@@ -674,8 +676,20 @@ func (w *AgentWorker) Conclude(ctx context.Context, input WorkerInput, failure s
 	} else {
 		prompt += "\n\n## Tool observations of this assignment\n(none recorded)\n"
 	}
-	prompt += "\n\nReturn only one JSON object: {\"evidence\":[],\"findings\":[],\"note\":\"...\",\"done\":false}."
+	prompt += "\n\nYou may call the read-only timeline_query tool to inspect events, findings, evidence bodies, or this assignment's subevents before summarizing. " +
+		"When finished, return only one JSON object: {\"evidence\":[],\"findings\":[],\"note\":\"...\",\"done\":false}."
 	settings := w.settings()
+	if toolProvider, ok := w.Provider.(llm.ToolProvider); ok && toolProvider.SupportsToolCalling() && w.TimelineStore != nil {
+		result, toolErr := w.concludeWithTimelineTool(ctx, input, prompt)
+		if toolErr == nil {
+			return result, nil
+		}
+		if ctx.Err() != nil {
+			return WorkerResult{}, toolErr
+		}
+		// Older/limited tool backends fall through to the bounded-tail
+		// single-shot conclusion below.
+	}
 	resp, err := w.chatOnce(ctx, llm.Request{
 		Model: w.Model, System: workerConcludeSystem,
 		Messages:         []llm.Message{{Role: "user", Content: prompt}},

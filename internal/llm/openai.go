@@ -46,6 +46,9 @@ func NewOpenAI(c Config, client *http.Client) *OpenAI {
 // ID returns the provider id.
 func (p *OpenAI) ID() string { return p.id }
 
+// SupportsToolCalling reports that this adapter serializes tool definitions.
+func (p *OpenAI) SupportsToolCalling() bool { return true }
+
 // OutputCap returns the configured per-reply output cap, or 0 when unset.
 func (p *OpenAI) OutputCap() int { return p.maxTokens }
 

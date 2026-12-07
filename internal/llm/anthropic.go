@@ -44,6 +44,9 @@ func NewAnthropic(c Config, client *http.Client) *Anthropic {
 // ID returns the provider id.
 func (p *Anthropic) ID() string { return p.id }
 
+// SupportsToolCalling reports that this adapter serializes tool definitions.
+func (p *Anthropic) SupportsToolCalling() bool { return true }
+
 // OutputCap returns the configured per-reply output cap, or 0 when unset.
 func (p *Anthropic) OutputCap() int { return p.maxTokens }
 
