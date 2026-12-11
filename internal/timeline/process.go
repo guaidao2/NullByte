@@ -177,12 +177,16 @@ func (p *ProcessWorker) run(ctx context.Context, input WorkerInput, conclude boo
 		}
 		runArchive = sessionArchive
 	}
+	taskInput := input
+	if input.SoftBudget > 0 && !input.SoftBudgetStartedAt.IsZero() {
+		taskInput.SoftBudgetRemaining = remainingSoftBudget(input.SoftBudget, input.SoftBudgetStartedAt)
+	}
 	task, err := json.Marshal(WorkerTaskFile{
 		ConfigPath: p.ConfigPath, DataDir: p.DataDir, Workspace: p.Workspace,
 		WorkerID: p.WorkerID, ArchiveToStdout: runArchive != nil, Conclude: conclude, Failure: failure,
 		ConcludeSteps: p.ConcludeSteps,
 		Observations:  input.Observations,
-		EventLog:      eventsPath, Input: input,
+		EventLog:      eventsPath, Input: taskInput,
 	})
 	if err != nil {
 		return WorkerResult{}, fmt.Errorf("timeline: encode worker task: %w", err)

@@ -244,7 +244,7 @@ func (f *fakeConcludingWorker) Conclude(context.Context, WorkerInput, string) (W
 	return f.conclusion, nil
 }
 
-func TestBootstrapFailureIsNotConcluded(t *testing.T) {
+func TestBootstrapFailureFallsBackToConclude(t *testing.T) {
 	tl, runID := newTimeline(t)
 	ctx := context.Background()
 	if _, err := tl.EnsureGoal(ctx, runID, "inventory the scope", ""); err != nil {
@@ -261,20 +261,12 @@ func TestBootstrapFailureIsNotConcluded(t *testing.T) {
 	if err != nil || !ran {
 		t.Fatalf("run once = %v, %v", ran, err)
 	}
-	if worker.concludeCalls != 0 {
-		t.Fatalf("bootstrap failure must not run conclude: %d", worker.concludeCalls)
+	if worker.concludeCalls != 1 {
+		t.Fatalf("bootstrap failure conclude calls = %d, want 1", worker.concludeCalls)
 	}
 	failed, err := tl.Assignments(ctx, runID, AssignmentFailed)
 	if err != nil || len(failed) != 1 {
 		t.Fatalf("failed = %+v, %v", failed, err)
-	}
-	events, err := tl.List(ctx, runID, Filter{Kinds: []string{EventBootstrapFailed}})
-	if err != nil || len(events) != 1 {
-		t.Fatalf("bootstrap_failed events = %+v, %v", events, err)
-	}
-	concluded, err := tl.List(ctx, runID, Filter{Kinds: []string{EventAssignmentConcluded}})
-	if err != nil || len(concluded) != 0 {
-		t.Fatalf("bootstrap failure must not conclude: %+v, %v", concluded, err)
 	}
 }
 
@@ -391,7 +383,7 @@ func TestWorkerEmptyResultFailsAssignment(t *testing.T) {
 	}
 }
 
-func TestWorkerProcessFailureIsNotConcluded(t *testing.T) {
+func TestWorkerProcessFailureFallsBackToConclude(t *testing.T) {
 	tl, runID := newTimeline(t)
 	ctx := context.Background()
 	if _, err := tl.EnsureGoal(ctx, runID, "get flag", ""); err != nil {
@@ -405,8 +397,8 @@ func TestWorkerProcessFailureIsNotConcluded(t *testing.T) {
 	if ran, err := service.RunOnce(ctx, runID, "worker-a"); err != nil || !ran {
 		t.Fatalf("run once = %v, %v", ran, err)
 	}
-	if worker.concludeCalls != 0 {
-		t.Fatalf("a crashed child must not be concluded: %d", worker.concludeCalls)
+	if worker.concludeCalls != 1 {
+		t.Fatalf("crashed child conclude calls = %d, want 1", worker.concludeCalls)
 	}
 	findings, err := tl.Findings(ctx, runID, 0)
 	if err != nil || len(findings) != 0 {

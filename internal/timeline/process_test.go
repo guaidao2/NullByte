@@ -112,6 +112,21 @@ func TestProcessWorkerHelper(t *testing.T) {
 	case "big":
 		_, _ = os.Stdout.Write(bytes.Repeat([]byte("x"), 2*maxWorkerOutput))
 	}
+	if os.Getenv("NULLBYTE_PROCESS_WORKER_MODE") == "budget" {
+		result := WorkerResult{
+			Evidence: []EvidenceDraft{{Target: task.Input.Assignment.Target, Summary: "budget", Body: "raw"}},
+			Note:     task.Input.SoftBudgetRemaining.String(),
+			Done:     true,
+		}
+		out, err := json.Marshal(result)
+		if err != nil {
+			os.Exit(5)
+		}
+		if err := os.WriteFile(resultPath, out, 0o600); err != nil {
+			os.Exit(6)
+		}
+		return
+	}
 	if task.Conclude {
 		result := WorkerResult{
 			Findings: []WorkerFinding{{
@@ -410,5 +425,24 @@ func TestProcessWorkerLargeOutputDoesNotBlock(t *testing.T) {
 	}
 	if !result.Done {
 		t.Fatalf("result = %+v", result)
+	}
+}
+
+func TestProcessWorkerRecomputesSoftBudgetBeforeSpawn(t *testing.T) {
+	worker := helperWorker(t, "budget")
+	input := testWorkerInput()
+	input.SoftBudget = 200 * time.Millisecond
+	input.SoftBudgetStartedAt = time.Now().Add(-195 * time.Millisecond)
+	input.SoftBudgetRemaining = 200 * time.Millisecond // stale value from RunOnce
+	result, err := worker.Run(context.Background(), input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remaining, err := time.ParseDuration(result.Note)
+	if err != nil {
+		t.Fatalf("child remaining note = %q: %v", result.Note, err)
+	}
+	if remaining >= 100*time.Millisecond {
+		t.Fatalf("child remaining = %s; spawn delay was not subtracted", remaining)
 	}
 }

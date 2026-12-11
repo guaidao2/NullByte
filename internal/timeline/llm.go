@@ -541,11 +541,18 @@ func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (result Worker
 		runnerExecutor = &teamExecutor{base: executor, client: team}
 		inject = team.drainInbox
 	}
+	var softDeadline time.Time
+	if input.SoftBudgetRemaining != 0 {
+		softDeadline = time.Now().Add(input.SoftBudgetRemaining)
+	}
 	runner := &agent.Runner{
 		Provider: w.Provider, Model: w.Model, Executor: runnerExecutor,
 		Gate: workerGateFor(w.Gate), Store: w.Store, RunID: run.ID, TaskID: input.Assignment.ID,
 		MaxIterations: w.MaxIterations, MaxToolChars: w.MaxToolChars, Sink: recorder,
 		Archive: w.Archive, ArchiveSource: "worker",
+		SoftDeadline:       softDeadline,
+		WrapUpMessage:      "时间预算已到，停止探索；用已有上下文和 task_result 提交最终证据/findings；只有确实需要时用 read_subtimeline/timeline 查看自己做过什么。",
+		WrapUpAllowedTools: []string{"task_result", "read_subtimeline", "timeline", "team_post"},
 	}
 	settings := w.settings()
 	runner.ContextWindow = settings.ContextWindow
@@ -1326,7 +1333,7 @@ func readSubtimelineSpec() llm.ToolSpec {
 		"type": "object",
 		"properties": map[string]any{
 			"assignmentId": map[string]any{"type": "string", "description": "Must be the current assignment or omitted; other assignments are rejected."},
-			"lastN":        map[string]any{"type": "integer", "description": "Newest N tool events (default 20, max 200)."},
+			"lastN":        map[string]any{"type": "integer", "description": "Newest N tool events; 0 = all retained rows."},
 		},
 	}
 	raw, _ := json.Marshal(schema)

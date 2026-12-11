@@ -14,9 +14,11 @@ type blockingConcludingWorker struct {
 	conclusion    WorkerResult
 }
 
-func (w *blockingConcludingWorker) Run(ctx context.Context, _ WorkerInput) (WorkerResult, error) {
-	<-ctx.Done()
-	return WorkerResult{}, ctx.Err()
+func (w *blockingConcludingWorker) Run(_ context.Context, input WorkerInput) (WorkerResult, error) {
+	if input.SoftBudgetRemaining == 0 {
+		return WorkerResult{}, errors.New("soft deadline was not delivered")
+	}
+	return WorkerResult{}, errors.New("wrap-up produced no result")
 }
 
 func (w *blockingConcludingWorker) Conclude(_ context.Context, _ WorkerInput, _ string) (WorkerResult, error) {

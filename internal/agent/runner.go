@@ -89,6 +89,13 @@ type Runner struct {
 	TaskID        string
 	MaxIterations int
 	MaxToolChars  int
+	// SoftDeadline switches the loop to wrap-up mode once reached: only
+	// WrapUpAllowedTools are advertised/executed and a wrap-up user message is
+	// injected. Zero disables wrap-up. An already-started call is allowed to
+	// finish; only hard timeout/cancel interrupts it.
+	SoftDeadline       time.Time
+	WrapUpMessage      string
+	WrapUpAllowedTools []string
 	// ContextWindow and CompactKeep control transcript compaction. Zero means
 	// a 1M-token budget and 16 recent messages.
 	ContextWindow int
@@ -140,6 +147,22 @@ func (r *Runner) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 		specs = r.Executor.Specs()
 	}
 	result := TurnResult{}
+	wrapUp := false
+	activateWrapUp := func() {
+		if wrapUp {
+			return
+		}
+		wrapUp = true
+		if len(r.WrapUpAllowedTools) > 0 {
+			specs = filterToolSpecs(specs, r.WrapUpAllowedTools)
+		}
+		if msg := strings.TrimSpace(r.WrapUpMessage); msg != "" {
+			wrapped := llm.Message{Role: "user", Content: msg}
+			msgs = append(msgs, wrapped)
+			r.persist(wrapped)
+		}
+		r.emit(Event{Kind: "notice", Summary: "时间预算已到，进入收尾"})
+	}
 
 	for i := 0; maxIter == 0 || i < maxIter; i++ {
 		if err := ctx.Err(); err != nil {
@@ -154,6 +177,9 @@ func (r *Runner) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 		if compacted, changed := compactMessagesWithArchive(ctx, r.Provider, r.Model, msgs, r.ContextWindow, r.CompactKeep, false, r.Archive, r.archiveSource(), req.Temperature, req.TemperatureSet); changed {
 			msgs = compacted
 			r.emit(Event{Kind: "context_compaction", Summary: "较早上下文已压缩"})
+		}
+		if !wrapUp && !r.SoftDeadline.IsZero() && !time.Now().Before(r.SoftDeadline) {
+			activateWrapUp()
 		}
 		maxTokens := req.MaxTokens
 		if capper, ok := r.Provider.(interface{ OutputCap() int }); ok {
@@ -244,7 +270,13 @@ func (r *Runner) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 				result.StopReason = "interrupted"
 				return result, ctx.Err()
 			}
-			out, images := r.execute(ctx, call)
+			var out string
+			var images []llm.Image
+			if wrapUp && !toolAllowed(call.Name, r.WrapUpAllowedTools) {
+				out = "rejected: time budget is over; only task_result/read_subtimeline/timeline/team_post are available. Submit the final result now."
+			} else {
+				out, images = r.execute(ctx, call)
+			}
 			out = Truncate(out, maxChars)
 			toolMsg := llm.Message{Role: "tool", ToolCallID: call.ID, Name: call.Name, Content: out}
 			msgs = append(msgs, toolMsg)
@@ -265,6 +297,29 @@ func (r *Runner) Run(ctx context.Context, req TurnRequest) (TurnResult, error) {
 	result.StopReason = "max_iterations"
 	r.emit(Event{Kind: "notice", Summary: "达到本 assignment 的迭代上限，收束并提交结果"})
 	return result, nil
+}
+
+func filterToolSpecs(specs []llm.ToolSpec, allowed []string) []llm.ToolSpec {
+	set := make(map[string]bool, len(allowed))
+	for _, name := range allowed {
+		set[name] = true
+	}
+	out := make([]llm.ToolSpec, 0, len(specs))
+	for _, spec := range specs {
+		if set[spec.Name] {
+			out = append(out, spec)
+		}
+	}
+	return out
+}
+
+func toolAllowed(name string, allowed []string) bool {
+	for _, candidate := range allowed {
+		if candidate == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Runner) callOnce(ctx context.Context, req llm.Request) (llm.Response, error) {

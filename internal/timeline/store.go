@@ -234,6 +234,9 @@ type Store struct {
 	// without the cache every inbox poll re-read all findings on the run.
 	verifiedMu    sync.Mutex
 	verifiedCache map[string]verifiedEvidenceCacheEntry
+	// subEventRetention is the configured per-assignment subtimeline cap.
+	// 0 means keep every row; AppendSubEvent only prunes when >0.
+	subEventRetention int
 }
 
 // verifiedEvidenceCacheEntry is valid while the run's finding/evidence shape is
@@ -241,6 +244,26 @@ type Store struct {
 type verifiedEvidenceCacheEntry struct {
 	fingerprint string
 	ids         map[string]bool
+}
+
+// SetSubEventRetention configures how many retained tool subevents one
+// assignment keeps. 0 (the zero value) retains everything.
+func (s *Store) SetSubEventRetention(limit int) {
+	if s == nil {
+		return
+	}
+	if limit < 0 {
+		limit = 0
+	}
+	s.subEventRetention = limit
+}
+
+// SubEventRetention reports the configured cap; 0 means unlimited.
+func (s *Store) SubEventRetention() int {
+	if s == nil {
+		return 0
+	}
+	return s.subEventRetention
 }
 
 // New ensures the timeline tables exist and runs the one-time hash-chain

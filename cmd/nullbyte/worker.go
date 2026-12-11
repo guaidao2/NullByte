@@ -82,6 +82,7 @@ func runTimelineWorker(args []string) {
 	if err != nil {
 		log.Fatalf("timeline-worker: timeline store: %v", err)
 	}
+	tstore.SetSubEventRetention(cfg.Runtime.TimelineSubEventRetention)
 
 	run, err := st.GetRun(task.Input.Assignment.RunID)
 	if err != nil {

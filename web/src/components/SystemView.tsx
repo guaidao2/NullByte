@@ -55,6 +55,7 @@ export default function SystemView({ health, config, auth, theme, onTheme, onLog
     hardSeconds: config?.runtime.timelineAssignmentHardSeconds ?? 0,
     wallSeconds: config?.runtime.timelineRunWallSeconds ?? 0,
     concludeSteps: config?.runtime.timelineConcludeSteps ?? 0,
+    subEventRetention: config?.runtime.timelineSubEventRetention ?? 0,
     bootstrapSeconds: config?.runtime.timelineBootstrapSeconds ?? 300,
     plannerReadSeconds: config?.runtime.plannerReadSeconds ?? 120,
     streamFirstTokenSeconds: config?.runtime.streamFirstTokenSeconds ?? 60,
@@ -90,6 +91,7 @@ export default function SystemView({ health, config, auth, theme, onTheme, onLog
       hardSeconds: config.runtime.timelineAssignmentHardSeconds ?? 0,
       wallSeconds: config.runtime.timelineRunWallSeconds ?? 0,
       concludeSteps: config.runtime.timelineConcludeSteps ?? 0,
+      subEventRetention: config.runtime.timelineSubEventRetention ?? 0,
       bootstrapSeconds: config.runtime.timelineBootstrapSeconds ?? 300,
       plannerReadSeconds: config.runtime.plannerReadSeconds ?? 120,
       streamFirstTokenSeconds: config.runtime.streamFirstTokenSeconds ?? 60,
@@ -103,7 +105,7 @@ export default function SystemView({ health, config, auth, theme, onTheme, onLog
     config?.runtime.timelineEvents, config?.runtime.timelineAssignmentSoftSeconds,
     config?.runtime.timelineAssignmentHardSeconds, config?.runtime.timelineRunWallSeconds,
     config?.runtime.timelineBootstrapSeconds, config?.runtime.plannerReadSeconds,
-    config?.runtime.timelineConcludeSteps,
+    config?.runtime.timelineConcludeSteps, config?.runtime.timelineSubEventRetention,
     config?.runtime.streamFirstTokenSeconds, config?.runtime.streamIdleSeconds,
     config?.runtime.streamMaxRetries, config?.runtime.streamRetryBudgetSeconds,
     config?.runtime.streamAttemptMaxSeconds,
@@ -175,6 +177,7 @@ export default function SystemView({ health, config, auth, theme, onTheme, onLog
           timelineAssignmentHardSeconds: scheduler.hardSeconds,
           timelineRunWallSeconds: scheduler.wallSeconds,
           timelineConcludeSteps: scheduler.concludeSteps,
+          timelineSubEventRetention: scheduler.subEventRetention,
           timelineBootstrapSeconds: scheduler.bootstrapSeconds,
           plannerReadSeconds: scheduler.plannerReadSeconds,
           streamFirstTokenSeconds: scheduler.streamFirstTokenSeconds,
@@ -429,6 +432,13 @@ export default function SystemView({ health, config, auth, theme, onTheme, onLog
                   value={scheduler.concludeSteps}
                   onChange={(event) => setScheduler({ ...scheduler, concludeSteps: Number(event.target.value) })} />
                 <p className="field-hint">conclude 的只读 timeline 工具最多跑几轮；0 = 不限制，仅受总结超时约束。</p>
+              </div>
+              <div className="field">
+                <label htmlFor="timeline-sub-retention">subtimeline 保留条数</label>
+                <input id="timeline-sub-retention" className="input" type="number" min={0}
+                  value={scheduler.subEventRetention}
+                  onChange={(event) => setScheduler({ ...scheduler, subEventRetention: Number(event.target.value) })} />
+                <p className="field-hint">每个 assignment 保留的工具事件数；0 = 保留全部。</p>
               </div>
               <div className="field">
                 <label htmlFor="timeline-bootstrap">初始探索</label>                <div className="hint-row">

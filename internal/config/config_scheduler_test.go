@@ -80,3 +80,18 @@ func TestConcludeStepsDefaultAndValidation(t *testing.T) {
 		t.Fatal("negative conclude steps should be rejected")
 	}
 }
+
+func TestSubEventRetentionDefaultsToKeepAll(t *testing.T) {
+	cfg := Default()
+	if cfg.Runtime.TimelineSubEventRetention != 0 {
+		t.Fatalf("subevent retention default = %d, want 0 (keep all)", cfg.Runtime.TimelineSubEventRetention)
+	}
+	cfg.Runtime.TimelineSubEventRetention = -1
+	if err := Validate(cfg); err == nil {
+		t.Fatal("negative subevent retention should be rejected")
+	}
+	cfg.Runtime.TimelineSubEventRetention = 5000
+	if err := Validate(cfg); err != nil {
+		t.Fatalf("positive retention should be accepted: %v", err)
+	}
+}

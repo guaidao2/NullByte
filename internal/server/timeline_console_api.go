@@ -287,6 +287,6 @@ func subtimelineMeta(ctx context.Context, tstore *timeline.Store, runID, assignm
 	return map[string]any{
 		"assignmentId": assignmentID,
 		"total":        total,
-		"retention":    timeline.DefaultSubEventRetention,
+		"retention":    tstore.SubEventRetention(),
 	}
 }

@@ -2,6 +2,7 @@ package timeline
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -155,9 +156,11 @@ type capturingConcludingWorker struct {
 	input WorkerInput
 }
 
-func (w *capturingConcludingWorker) Run(ctx context.Context, _ WorkerInput) (WorkerResult, error) {
-	<-ctx.Done()
-	return WorkerResult{}, ctx.Err()
+func (w *capturingConcludingWorker) Run(_ context.Context, input WorkerInput) (WorkerResult, error) {
+	if input.SoftBudgetRemaining == 0 {
+		return WorkerResult{}, errors.New("soft deadline missing")
+	}
+	return WorkerResult{}, errors.New("wrap-up produced no result")
 }
 
 func (w *capturingConcludingWorker) Conclude(_ context.Context, input WorkerInput, _ string) (WorkerResult, error) {

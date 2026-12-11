@@ -130,7 +130,7 @@ func (w *AgentWorker) concludeTimelineQuery(ctx context.Context, input WorkerInp
 	case "subevents":
 		// Never trust a model-supplied assignment id: the conclusion may only
 		// read the assignment it is summarizing.
-		events, err := w.TimelineStore.SubEvents(ctx, runID, input.Assignment.ID, DefaultSubEventRetention)
+		events, err := w.TimelineStore.SubEvents(ctx, runID, input.Assignment.ID, 0)
 		if err != nil {
 			return "error: " + err.Error()
 		}

@@ -132,6 +132,9 @@ type RuntimeConfig struct {
 	// round limit (the conclusion is bounded by ConcludeTimeout); >0 forces a
 	// tool-less final summary after that many tool rounds.
 	TimelineConcludeSteps int `json:"timelineConcludeSteps"`
+	// TimelineSubEventRetention is how many tool subevents one assignment
+	// keeps. 0 means retain all; >0 prunes the oldest beyond that count.
+	TimelineSubEventRetention int `json:"timelineSubEventRetention"`
 	// TimelineWorkerTimeoutSeconds is a hard child-process budget. Zero (the
 	// default) means no handler-side deadline: only an external cancel stops a
 	// worker. Set it only when a platform needs an explicit bound.
@@ -756,6 +759,7 @@ func Validate(cfg Config) error {
 		{"timelineWorkerTimeoutSeconds", cfg.Runtime.TimelineWorkerTimeoutSeconds},
 		{"timelineBatchFailureLimit", cfg.Runtime.TimelineBatchFailureLimit},
 		{"timelineConcludeSteps", cfg.Runtime.TimelineConcludeSteps},
+		{"timelineSubEventRetention", cfg.Runtime.TimelineSubEventRetention},
 	}
 	for _, item := range values {
 		if item.value < 0 {
@@ -955,6 +959,9 @@ func normalize(cfg *Config) {
 	}
 	if cfg.Runtime.TimelineConcludeSteps < 0 {
 		cfg.Runtime.TimelineConcludeSteps = 0
+	}
+	if cfg.Runtime.TimelineSubEventRetention < 0 {
+		cfg.Runtime.TimelineSubEventRetention = 0
 	}
 	if cfg.Runtime.TimelineBootstrapSeconds < 0 {
 		cfg.Runtime.TimelineBootstrapSeconds = 0

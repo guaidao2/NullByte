@@ -363,6 +363,8 @@ export interface AppConfig {
     timelineRunWallSeconds: number;
     /** Cap on conclude's read-only tool steps; 0 = no step cap. */
     timelineConcludeSteps: number;
+    /** Tool subevents retained per assignment; 0 = retain all. */
+    timelineSubEventRetention: number;
     /** Initial exploration budget in seconds; 0 = exploration off. */
     timelineBootstrapSeconds: number;
     /** Planner read-loop wall clock in seconds; 0 = no wall clock. */

@@ -72,7 +72,8 @@ export default function SubtimelinePanel({ state }: { state: SubtimelineView | n
     return <p className="sheet-muted">正在读取工具控制台…</p>;
   }
 
-  const retained = state.total >= state.retention;
+  const unlimited = state.retention <= 0;
+  const retained = !unlimited && state.total >= state.retention;
 
   return (
     <div className="subtimeline">
@@ -82,12 +83,12 @@ export default function SubtimelinePanel({ state }: { state: SubtimelineView | n
           {state.live ? <><span className="live-dot" aria-hidden />实时 tail</> : "历史记录"}
         </span>
         <span className="sub-toolbar-meta">
-          {state.events.length} / {state.total} 条 · 保留上限 {state.retention} 条/assignment
+          {state.events.length} / {state.total} 条 · {unlimited ? "保留上限 不限（全部保留）" : `保留上限 ${state.retention} 条/assignment`}
         </span>
         {state.loading ? <Spinner label="同步" /> : null}
       </div>
 
-      {state.truncated ? (
+      {!unlimited && state.truncated ? (
         <p className="truncation-note">
           已截断：该 assignment 只保留最近 {state.retention} 条工具记录，更早的已被保留策略删除。
         </p>

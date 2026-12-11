@@ -34,6 +34,7 @@ func (s *Server) timelineStore() (*timeline.Store, error) {
 	if err != nil {
 		return nil, err
 	}
+	tstore.SetSubEventRetention(s.cfg.Runtime.TimelineSubEventRetention)
 	// Team messages are a side table; push each newly appended one to the
 	// console over the existing per-run hub. Private messages are included for
 	// the authenticated human console only; the planner never reads this frame.
@@ -512,9 +513,6 @@ func (s *Server) handleTimelineSubtimeline(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	limit := queryInt(r, "last", 20)
-	if limit > timeline.DefaultSubEventRetention {
-		limit = timeline.DefaultSubEventRetention
-	}
 	events, err := tstore.SubEvents(r.Context(), run.ID, assignmentID, limit)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err)
@@ -527,7 +525,7 @@ func (s *Server) handleTimelineSubtimeline(w http.ResponseWriter, r *http.Reques
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"events": events, "assignmentId": assignmentID,
-		"retention": timeline.DefaultSubEventRetention, "total": total,
+		"retention": tstore.SubEventRetention(), "total": total,
 		"returned": len(events), "truncated": total > len(events),
 	})
 }

@@ -101,6 +101,15 @@ type WorkerInput struct {
 	Assignment Assignment   `json:"assignment"`
 	Events     []Event      `json:"events,omitempty"`
 	Findings   []Finding    `json:"findings,omitempty"`
+	// SoftBudgetRemaining is a hint for in-process workers. ProcessWorker
+	// overwrites it immediately before writing the task file with the value
+	// recomputed from SoftBudget/SoftBudgetStartedAt. 0 disables wrap-up.
+	SoftBudgetRemaining time.Duration `json:"softBudgetRemaining,omitempty"`
+	// SoftBudget and SoftBudgetStartedAt are in-process only: they let
+	// ProcessWorker subtract task marshal/write and child spawn time. They are
+	// never serialized, so the child still receives only a remaining duration.
+	SoftBudget          time.Duration `json:"-"`
+	SoftBudgetStartedAt time.Time     `json:"-"`
 	// Observations is the bounded subtimeline tail (tool, args, result, exit)
 	// the dispatcher collected before a tool-less conclusion. It is only set
 	// for Conclude: an ordinary run sees its own tool results in-context.
@@ -222,6 +231,21 @@ func (s *WorkerService) signalGoalCandidate(ctx context.Context, runID, workerID
 	if s.OnEvent != nil {
 		s.OnEvent(event)
 	}
+}
+
+// remainingSoftBudget subtracts parent-side preparation time from the
+// configured budget. A non-positive result is represented as a tiny negative
+// duration: zero means "wrap-up disabled", while negative means "already
+// expired, switch to wrap-up immediately without canceling an in-flight call".
+func remainingSoftBudget(budget time.Duration, startedAt time.Time) time.Duration {
+	if budget <= 0 {
+		return 0
+	}
+	remaining := budget - time.Since(startedAt)
+	if remaining <= 0 {
+		return -time.Nanosecond
+	}
+	return remaining
 }
 
 // softBudgetFor returns the effective soft budget for one phase.
@@ -653,6 +677,10 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 	if !ok {
 		return false, nil
 	}
+	// The soft budget covers claim-to-child-start. RunOnce records startedAt so
+	// ProcessWorker can recompute the remaining duration immediately before the
+	// task file is written.
+	softStarted := time.Now()
 	// Bookkeeping after a claim must survive a client abort: otherwise the
 	// assignment stays running forever and its target+objective can never be
 	// reclaimed. Only the model/tool run uses the cancelable request context.
@@ -714,19 +742,17 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 	if session != nil {
 		defer func() { session.Close(succeeded) }()
 	}
-	// A soft budget wraps the model/tool run without killing the dispatcher:
-	// when it fires, the assignment gets the normal tool-less conclusion pass
-	// instead of being lost as an infrastructure timeout.
+	// A soft budget is a wrap-up deadline, not a context cancel: the same
+	// worker/session stops exploring and submits with task_result, so no
+	// context or transcript is lost.
 	runCtx := workerCtx
-	softTimedOut := false
-	if budget := s.softBudgetFor(assignment.Phase); budget > 0 {
-		var cancelSoft context.CancelFunc
-		runCtx, cancelSoft = context.WithTimeout(workerCtx, budget)
-		defer cancelSoft()
-	}
+	budget := s.softBudgetFor(assignment.Phase)
 	input := WorkerInput{
 		Goal: goal, Scope: scope, Brief: briefText, TeamView: teamView,
 		Assignment: assignment, Events: events, Findings: findings,
+		SoftBudgetRemaining: remainingSoftBudget(budget, softStarted),
+		SoftBudget:          budget,
+		SoftBudgetStartedAt: softStarted,
 	}
 	if session != nil {
 		input.Team = session.Input()
@@ -742,43 +768,8 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 		}
 		return true, workerCtx.Err()
 	}
-	if errors.Is(runCtx.Err(), context.DeadlineExceeded) && workerCtx.Err() == nil {
-		softTimedOut = true
-	}
 	if err != nil {
-		if softTimedOut && assignment.Phase != AssignmentPhaseBootstrap {
-			err = fmt.Errorf("assignment soft budget exceeded: %w", err)
-		}
-		if assignment.Phase == AssignmentPhaseBootstrap && workerCtx.Err() == nil && !softTimedOut {
-			failErr := s.Store.FailAssignment(bookCtx, assignment.ID, workerID, err.Error())
-			if failErr != nil {
-				if errors.Is(failErr, ErrConflict) {
-					// The claim was lost (cancel or reclaim); that owner is
-					// responsible for the phase outcome.
-					return true, nil
-				}
-				return true, failErr
-			}
-			_, _ = s.Store.Append(bookCtx, Event{
-				RunID: runID, Actor: workerID, Kind: EventBootstrapFailed,
-				Target: assignment.Target, Summary: "bootstrap failed", Body: err.Error(),
-			})
-			return true, nil
-		}
-		if errors.Is(err, ErrWorkerProcess) && !softTimedOut {
-			// A crashed or timed-out child never observed the target. Treat it
-			// as an infrastructure failure, not as a dead-end fact: turning it
-			// into 此路不通 poisons the graph and can make the planner give up.
-			failErr := s.Store.FailAssignment(bookCtx, assignment.ID, workerID, err.Error())
-			if failErr != nil {
-				if errors.Is(failErr, ErrConflict) {
-					return true, nil
-				}
-				return true, failErr
-			}
-			return true, nil
-		}
-		if concluder, ok := s.Worker.(Concluder); ok && (workerCtx.Err() == nil || softTimedOut) {
+		if concluder, ok := s.Worker.(Concluder); ok && workerCtx.Err() == nil {
 			// The conclusion is a new turn: it must not inherit the exhausted
 			// soft deadline. It is bounded by ConcludeTimeout instead.
 			concludeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.concludeTimeout())
@@ -795,6 +786,12 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 			}
 		}
 		_ = s.Store.FailAssignment(bookCtx, assignment.ID, workerID, err.Error())
+		if errors.Is(err, ErrWorkerProcess) {
+			// Without a Concluder there is no summary to apply. The assignment
+			// is already marked failed; returning the infrastructure error here
+			// would turn every crashed child into a batch failure and end the run.
+			return true, nil
+		}
 		return true, err
 	}
 	if len(result.Evidence) == 0 && len(result.Findings) == 0 {

@@ -283,7 +283,7 @@ func TestSubtimelineEndpointReportsRetentionAndTruncation(t *testing.T) {
 	if len(payload.Events) != 2 || payload.Returned != 2 {
 		t.Fatalf("events = %+v", payload)
 	}
-	if payload.Retention != timeline.DefaultSubEventRetention || payload.Total != 3 || !payload.Truncated {
+	if payload.Retention != 0 || payload.Total != 3 || !payload.Truncated {
 		t.Fatalf("metadata = %+v", payload)
 	}
 }

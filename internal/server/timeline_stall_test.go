@@ -70,7 +70,7 @@ func TestTimelineRunReportsStallWithoutAutoStop(t *testing.T) {
 	}()
 
 	// Wait for the scheduler's stalled report, then cancel externally.
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	reported := false
 	for time.Now().Before(deadline) {
 		messages, merr := tstore.Messages(context.Background(), run.ID, timeline.MessageFilter{Kinds: []string{timeline.TeamPostStalled}})

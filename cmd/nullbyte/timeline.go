@@ -81,6 +81,7 @@ func runTimeline(args []string) {
 	if err != nil {
 		log.Fatalf("timeline: %v", err)
 	}
+	tstore.SetSubEventRetention(cfg.Runtime.TimelineSubEventRetention)
 	timeline.SetArchiveManifestSink(func(manifest timeline.ArchiveManifest) error {
 		return tstore.SaveArchiveManifest(manifest.RunID, manifest)
 	})

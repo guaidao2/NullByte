@@ -188,7 +188,10 @@ func (s *Store) AppendSubEvent(ctx context.Context, event SubEvent) (SubEvent, e
 			boolInt(event.Private)); err != nil {
 			return err
 		}
-		return pruneSubEventsTx(tx, event.RunID, event.AssignmentID, DefaultSubEventRetention)
+		if s.subEventRetention > 0 {
+			return pruneSubEventsTx(tx, event.RunID, event.AssignmentID, s.subEventRetention)
+		}
+		return nil
 	})
 	if err != nil {
 		return SubEvent{}, err
@@ -210,7 +213,7 @@ func pruneSubEventsTx(tx *sql.Tx, runID, assignmentID string, keep int) error {
 }
 
 // SubEvents returns one assignment's most recent non-private tool events in
-// chronological order. A non-positive limit uses DefaultSubEventRetention.
+// chronological order. A non-positive limit means all retained rows.
 // Rows marked private (including legacy read_private_evidence rows backfilled
 // by the upgrade migration) are excluded from every shared read.
 func (s *Store) SubEvents(ctx context.Context, runID, assignmentID string, limit int) ([]SubEvent, error) {
@@ -219,14 +222,17 @@ func (s *Store) SubEvents(ctx context.Context, runID, assignmentID string, limit
 	if runID == "" || assignmentID == "" {
 		return nil, ErrInvalid
 	}
-	if limit <= 0 || limit > DefaultSubEventRetention {
-		limit = DefaultSubEventRetention
-	}
-	rows, err := s.st.DB.QueryContext(ctx, `SELECT id, run_id, assignment_id, ts, tool,
+	query := `SELECT id, run_id, assignment_id, ts, tool,
 		args_summary, result_summary, exit_code, has_exit, stdout_bytes, stderr_bytes,
 		duration_ms, raw_sha256, error, private
 		FROM timeline_sub_events WHERE run_id=? AND assignment_id=? AND private=0
-		ORDER BY seq DESC LIMIT ?`, runID, assignmentID, limit)
+		ORDER BY seq DESC`
+	args := []any{runID, assignmentID}
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := s.st.DB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

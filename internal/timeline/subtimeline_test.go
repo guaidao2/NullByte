@@ -106,6 +106,7 @@ func TestSubtimelineIsNotTheMainTimelineNorPlannerInput(t *testing.T) {
 
 func TestSubtimelineRetentionCapsOneAssignment(t *testing.T) {
 	tl, runID := newTimeline(t)
+	tl.SetSubEventRetention(DefaultSubEventRetention)
 	ctx := context.Background()
 	for i := 0; i < DefaultSubEventRetention+7; i++ {
 		if _, err := tl.AppendSubEvent(ctx, SubEvent{
@@ -160,5 +161,29 @@ func TestSubtimelineReadToolReturnsOnDemandHistory(t *testing.T) {
 	}
 	if len(got) != 2 || got[1].ResultSummary != "r-2" {
 		t.Fatalf("read_subtimeline = %+v", got)
+	}
+}
+
+func TestSubtimelineRetentionDefaultsToKeepAll(t *testing.T) {
+	tl, runID := newTimeline(t)
+	ctx := context.Background()
+	const total = DefaultSubEventRetention + 7
+	for i := 0; i < total; i++ {
+		if _, err := tl.AppendSubEvent(ctx, SubEvent{
+			RunID: runID, AssignmentID: "asg-all", Tool: "shell",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count, err := tl.SubEventCount(ctx, runID, "asg-all")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count != total {
+		t.Fatalf("count = %d, want all %d rows", count, total)
+	}
+	events, err := tl.SubEvents(ctx, runID, "asg-all", 0)
+	if err != nil || len(events) != total {
+		t.Fatalf("events = %d, %v", len(events), err)
 	}
 }
