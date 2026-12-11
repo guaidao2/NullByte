@@ -33,11 +33,16 @@ type PlanInput struct {
 
 // Plan is what an orchestrator decides to do next.
 type Plan struct {
-	Assignments  []AssignmentDraft `json:"assignments,omitempty"`
-	Findings     []Finding         `json:"findings,omitempty"`
-	GoalAchieved bool              `json:"goalAchieved"`
-	GoalSummary  string            `json:"goalSummary,omitempty"`
-	Note         string            `json:"note,omitempty"`
+	Assignments       []AssignmentDraft `json:"assignments,omitempty"`
+	CancelAssignments []string          `json:"cancelAssignments,omitempty"`
+	Findings          []Finding         `json:"findings,omitempty"`
+	GoalAchieved      bool              `json:"goalAchieved"`
+	GoalSummary       string            `json:"goalSummary,omitempty"`
+	Note              string            `json:"note,omitempty"`
+	// CreatedAssignments counts the drafts this plan actually accepted after
+	// dedupe and per-objective caps. It is scheduler bookkeeping, not part of
+	// the model-facing plan, so it is never serialized.
+	CreatedAssignments int `json:"-"`
 }
 
 // Planner is the model-facing decision contract. Implementations may be LLM
@@ -156,6 +161,7 @@ func (o *Orchestrator) RunOnce(ctx context.Context, runID string) (Plan, error) 
 		if _, err := o.Store.Assign(ctx, runID, draft); err != nil {
 			return plan, err
 		}
+		plan.CreatedAssignments++
 		objectiveCounts[objectiveKey]++
 	}
 	existing := map[string]bool{}

@@ -168,6 +168,111 @@ type WorkerService struct {
 	// beforeClaim is a test seam for a slow non-claiming RunOnce. Production
 	// leaves it nil.
 	beforeClaim func() error
+	// afterClaim is a test seam between ClaimAssignment and registerRunning.
+	// Production leaves it nil.
+	afterClaim    func(Assignment)
+	runningMu     sync.Mutex
+	runningCancel map[string]runningRegistration
+	// pendingCancel remembers planner cancellations for assignments whose
+	// worker context is not registered yet (the claim -> register window).
+	pendingCancel map[string]time.Time
+	runningToken  uint64
+}
+
+// runningRegistration ties one cancel func to the registration that created
+// it, so a stale worker cannot unregister a newer worker for the same
+// assignment (a lease can be reclaimed while the old run is still unwinding).
+type runningRegistration struct {
+	token  uint64
+	cancel context.CancelFunc
+}
+
+// pendingCancelTTL bounds the tombstone table: a canceled pending assignment is
+// never claimed, and a cancellation whose claim never happens must not leak.
+const pendingCancelTTL = 10 * time.Minute
+
+// RegisterRunning records how to cancel one running assignment. It is used by
+// the planner control path to cancel a specific assignment without touching
+// its siblings.
+func (s *WorkerService) registerRunning(assignmentID string, cancel context.CancelFunc) uint64 {
+	if s == nil || strings.TrimSpace(assignmentID) == "" || cancel == nil {
+		return 0
+	}
+	s.runningMu.Lock()
+	if s.runningCancel == nil {
+		s.runningCancel = map[string]runningRegistration{}
+	}
+	if s.pendingCancel == nil {
+		s.pendingCancel = map[string]time.Time{}
+	}
+	s.runningToken++
+	token := s.runningToken
+	s.runningCancel[assignmentID] = runningRegistration{token: token, cancel: cancel}
+	_, canceledEarly := s.pendingCancel[assignmentID]
+	delete(s.pendingCancel, assignmentID)
+	s.prunePendingCancelsLocked(time.Now())
+	s.runningMu.Unlock()
+	if canceledEarly {
+		// A planner cancel landed after the claim but before this registration.
+		// The store row is already canceled; stop the worker before it runs.
+		cancel()
+	}
+	return token
+}
+
+// unregisterRunning removes a registration only while it is still the current
+// one. The token check is what keeps an old (reclaimed) worker's defer from
+// deleting the live worker's cancel func.
+func (s *WorkerService) unregisterRunning(assignmentID string, token uint64) {
+	if s == nil || token == 0 {
+		return
+	}
+	s.runningMu.Lock()
+	if current, ok := s.runningCancel[assignmentID]; ok && current.token == token {
+		delete(s.runningCancel, assignmentID)
+	}
+	s.runningMu.Unlock()
+}
+
+// prunePendingCancelsLocked drops expired tombstones; caller holds runningMu.
+// It only prunes when the table has grown, so the common path stays cheap.
+func (s *WorkerService) prunePendingCancelsLocked(at time.Time) {
+	if len(s.pendingCancel) <= 64 {
+		return
+	}
+	for id, ts := range s.pendingCancel {
+		if at.Sub(ts) > pendingCancelTTL {
+			delete(s.pendingCancel, id)
+		}
+	}
+}
+
+// CancelAssignment cancels the worker context of one running assignment. It
+// does not touch other assignments. When the assignment is between claim and
+// registration, the request is remembered as a tombstone and honored by
+// registerRunning.
+func (s *WorkerService) CancelAssignment(assignmentID string) {
+	if s == nil {
+		return
+	}
+	assignmentID = strings.TrimSpace(assignmentID)
+	if assignmentID == "" {
+		return
+	}
+	s.runningMu.Lock()
+	if s.pendingCancel == nil {
+		s.pendingCancel = map[string]time.Time{}
+	}
+	var cancel context.CancelFunc
+	if entry, ok := s.runningCancel[assignmentID]; ok {
+		cancel = entry.cancel
+	} else {
+		s.pendingCancel[assignmentID] = time.Now()
+	}
+	s.runningMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 // batchState lets one worker's goal candidate stop the rest of the batch from
@@ -175,6 +280,10 @@ type WorkerService struct {
 type batchState struct {
 	mu      sync.Mutex
 	stopped bool
+	// stopGen increments on every Stop. The scheduler uses it to distinguish a
+	// candidate this plan already read from a stop that landed while the plan
+	// was running, so reopening claims cannot swallow the newer candidate.
+	stopGen uint64
 }
 
 func (b *batchState) Stop() {
@@ -183,6 +292,7 @@ func (b *batchState) Stop() {
 	}
 	b.mu.Lock()
 	b.stopped = true
+	b.stopGen++
 	b.mu.Unlock()
 }
 
@@ -193,6 +303,44 @@ func (b *batchState) Stopped() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.stopped
+}
+
+// StopGeneration returns the current stop generation. The scheduler snapshots
+// it before a planner pass.
+func (b *batchState) StopGeneration() uint64 {
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.stopGen
+}
+
+// ReopenIfGeneration clears the stop flag only when no new stop landed since gen
+// was captured. Check and open happen under the same lock, so a candidate
+// arriving between the scheduler's DB check and the reopen cannot be missed.
+func (b *batchState) ReopenIfGeneration(gen uint64) bool {
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopGen != gen {
+		return false
+	}
+	b.stopped = false
+	return true
+}
+
+// Open re-enables claiming after the planner has handled a candidate without
+// achieving the goal.
+func (b *batchState) Open() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	b.stopped = false
+	b.mu.Unlock()
 }
 
 type batchStateKey struct{}
@@ -293,7 +441,7 @@ func (s *WorkerService) heartbeatInterval() time.Duration {
 
 // applyConcluded records a tool-less summary. It never writes evidence: a
 // conclusion is memory, not proof.
-func (s *WorkerService) applyConcluded(ctx context.Context, runID, workerID string, assignment Assignment, result WorkerResult, failure string) error {
+func (s *WorkerService) applyConcluded(ctx context.Context, runID, workerID string, assignment Assignment, result WorkerResult, failure string) (bool, error) {
 	existing := map[string]bool{}
 	if findings, err := s.Store.Findings(ctx, runID, 0); err == nil {
 		for _, finding := range findings {
@@ -332,7 +480,7 @@ func (s *WorkerService) applyConcluded(ctx context.Context, runID, workerID stri
 			Status: StatusOpen, SourceAssignmentID: assignment.ID,
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
 		existing[key] = true
 		if rank := findingRank(kind); rank > primaryRank {
@@ -350,23 +498,23 @@ func (s *WorkerService) applyConcluded(ctx context.Context, runID, workerID stri
 				RunID: runID, Actor: workerID, Kind: EventMessage,
 				Target: assignment.Target, Summary: "worker concluded", Body: result.Note,
 			}); err != nil {
-				return err
+				return false, err
 			}
 		}
 		if err := s.Store.FailAssignment(ctx, assignment.ID, workerID, "conclusion produced no usable finding"); err != nil {
 			if errors.Is(err, ErrConflict) {
-				return nil
+				return false, nil
 			}
-			return err
+			return false, err
 		}
-		return nil
+		return false, nil
 	}
 	if primaryID != "" {
 		if err := s.Store.LinkAssignmentFact(ctx, assignment.ID, workerID, primaryID); err != nil {
 			if errors.Is(err, ErrConflict) {
-				return nil
+				return false, nil
 			}
-			return err
+			return false, err
 		}
 	}
 	if strings.TrimSpace(result.Note) != "" {
@@ -374,20 +522,20 @@ func (s *WorkerService) applyConcluded(ctx context.Context, runID, workerID stri
 			RunID: runID, Actor: workerID, Kind: EventMessage,
 			Target: assignment.Target, Summary: "worker concluded", Body: result.Note,
 		}); err != nil {
-			return err
+			return false, err
 		}
 	}
 	if err := s.Store.CompleteAssignment(ctx, assignment.ID, workerID, "completed"); err != nil {
 		if errors.Is(err, ErrConflict) {
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
 	_, err := s.Store.Append(ctx, Event{
 		RunID: runID, Actor: workerID, Kind: EventAssignmentConcluded,
 		Target: assignment.Target, Summary: "assignment concluded", Body: clipText(failure, 2000),
 	})
-	return err
+	return err == nil, err
 }
 
 // ensureDeadEndFinding is intentionally gone: a negative fact must come from a
@@ -655,6 +803,12 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 	if err != nil {
 		return false, err
 	}
+	if goal.Status == GoalAchieved {
+		// The run is over: do not claim new work, even if the scheduler has not
+		// observed the external achievement yet. ClaimAssignment repeats this
+		// check inside its transaction to close the remaining race.
+		return false, nil
+	}
 	if batchStateFrom(ctx).Stopped() {
 		// A sibling already produced a goal candidate: do not claim anything
 		// new, so the planner gets a stable picture before the next batch.
@@ -677,14 +831,35 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 	if !ok {
 		return false, nil
 	}
+	if s.afterClaim != nil {
+		s.afterClaim(assignment)
+	}
 	// The soft budget covers claim-to-child-start. RunOnce records startedAt so
 	// ProcessWorker can recompute the remaining duration immediately before the
 	// task file is written.
 	softStarted := time.Now()
+	// Register the cancel handle as soon as the claim is ours, before any
+	// further reads. A planner cancel that lands after the claim then finds a
+	// live context instead of only changing the store row, and a tombstone left
+	// by a cancel in the claim -> register window is consumed here.
+	workerCtx, cancelWorker := context.WithCancel(ctx)
+	registerToken := s.registerRunning(assignment.ID, cancelWorker)
+	defer cancelWorker()
+	defer s.unregisterRunning(assignment.ID, registerToken)
 	// Bookkeeping after a claim must survive a client abort: otherwise the
 	// assignment stays running forever and its target+objective can never be
 	// reclaimed. Only the model/tool run uses the cancelable request context.
 	bookCtx := context.WithoutCancel(ctx)
+	// Re-read the assignment after registering. This closes the window where a
+	// cancel changed the store row before the registry knew about the worker.
+	if status, statusErr := s.Store.AssignmentStatus(bookCtx, runID, assignment.ID); statusErr == nil {
+		if status == AssignmentCanceled || status == AssignmentFailed || status == AssignmentDone {
+			return true, nil
+		}
+	} else if !errors.Is(statusErr, ErrNotFound) {
+		_ = s.Store.FailAssignment(bookCtx, assignment.ID, workerID, "assignment status read failed")
+		return true, statusErr
+	}
 	events, err := s.Store.List(bookCtx, runID, Filter{Limit: s.MaxEvents})
 	if err != nil {
 		_ = s.Store.FailAssignment(bookCtx, assignment.ID, workerID, "timeline read failed")
@@ -706,12 +881,8 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 	}
 	// The worker run is canceled as soon as the heartbeat notices the claim was
 	// lost, so a stolen assignment cannot keep writing facts in parallel.
-	workerCtx, cancelWorker := context.WithCancel(ctx)
-	defer cancelWorker()
-	// Tool observations become subtimeline rows (not timeline events). The sink
-	// is installed on the worker context, so both an in-process worker and the
-	// dispatcher's process-worker tail report through the same path. OnSubEvent
-	// only adds the SSE notification; persistence does not depend on it.
+	// workerCtx/cancelWorker were created and registered immediately after the
+	// claim (see above), so no claim -> register window remains here.
 	workerCtx = WithToolEventSink(workerCtx, func(event ToolEvent) {
 		event.RunID = runID
 		event.AssignmentID = assignment.ID
@@ -763,24 +934,37 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 		// result must not write evidence/findings or complete the assignment.
 		failErr := s.Store.FailAssignment(bookCtx, assignment.ID, workerID,
 			"assignment canceled before its result was applied")
-		if failErr != nil && !errors.Is(failErr, ErrConflict) {
+		if failErr != nil {
+			if errors.Is(failErr, ErrConflict) {
+				// A planner cancel already moved the assignment out of running;
+				// its late result is intentionally discarded and must not count
+				// as a failed claim.
+				return true, nil
+			}
 			return true, failErr
 		}
 		return true, workerCtx.Err()
 	}
 	if err != nil {
 		if concluder, ok := s.Worker.(Concluder); ok && workerCtx.Err() == nil {
-			// The conclusion is a new turn: it must not inherit the exhausted
-			// soft deadline. It is bounded by ConcludeTimeout instead.
-			concludeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), s.concludeTimeout())
+			// The conclusion is a new turn bounded by ConcludeTimeout, but it
+			// still derives from the worker context: a pause, goal, run cancel or
+			// planner cancel must stop it immediately instead of holding the pool
+			// open for the full timeout.
+			concludeCtx, cancel := context.WithTimeout(workerCtx, s.concludeTimeout())
 			conclusion, concludeErr := concluder.Conclude(concludeCtx, WorkerInput{
 				Goal: goal, Scope: scope, Brief: briefText, TeamView: teamView,
 				Assignment: assignment, Events: events, Findings: findings,
 				Observations: s.concludeObservationDigest(bookCtx, runID, assignment.ID),
 			}, err.Error())
 			cancel()
+			if cancelErr := workerCtx.Err(); cancelErr != nil {
+				_ = s.Store.FailAssignment(bookCtx, assignment.ID, workerID,
+					"assignment canceled during conclusion")
+				return true, cancelErr
+			}
 			if concludeErr == nil && workerResultMeaningful(conclusion) {
-				if applyErr := s.applyConcluded(bookCtx, runID, workerID, assignment, conclusion, err.Error()); applyErr == nil {
+				if _, applyErr := s.applyConcluded(bookCtx, runID, workerID, assignment, conclusion, err.Error()); applyErr == nil {
 					return true, nil
 				}
 			}
@@ -797,8 +981,41 @@ func (s *WorkerService) RunOnce(ctx context.Context, runID, workerID string) (bo
 	if len(result.Evidence) == 0 && len(result.Findings) == 0 {
 		// A successful child that returns neither evidence nor a finding has
 		// not learned anything about the target. Do not mint a negative fact:
-		// that would mark an untried direction as a dead end. Leave it failed
-		// so the planner can retry the objective with a different method.
+		// that would mark an untried direction as a dead end. Give the
+		// conclusion fallback one chance to salvage the assignment from its
+		// retained observations before failing it.
+		if concluder, ok := s.Worker.(Concluder); ok && workerCtx.Err() == nil {
+			concludeCtx, cancel := context.WithTimeout(workerCtx, s.concludeTimeout())
+			conclusion, concludeErr := concluder.Conclude(concludeCtx, WorkerInput{
+				Goal: goal, Scope: scope, Brief: briefText, TeamView: teamView,
+				Assignment: assignment, Events: events, Findings: findings,
+				Observations: s.concludeObservationDigest(bookCtx, runID, assignment.ID),
+			}, "worker returned no evidence or finding")
+			cancel()
+			if cancelErr := workerCtx.Err(); cancelErr != nil {
+				_ = s.Store.FailAssignment(bookCtx, assignment.ID, workerID,
+					"assignment canceled during conclusion")
+				return true, cancelErr
+			}
+			if concludeErr == nil && workerResultMeaningful(conclusion) {
+				usable, applyErr := s.applyConcluded(bookCtx, runID, workerID, assignment, conclusion, "worker returned no evidence or finding")
+				if applyErr == nil {
+					if usable {
+						return true, nil
+					}
+					// applyConcluded already failed the assignment with no usable
+					// finding. Do not call FailAssignment again (that would look
+					// like a conflict); report the empty-result failure instead.
+					if strings.TrimSpace(result.Note) != "" {
+						_, _ = s.Store.Append(bookCtx, Event{
+							RunID: runID, Actor: workerID, Kind: EventMessage,
+							Target: assignment.Target, Summary: "worker", Body: result.Note,
+						})
+					}
+					return true, errEmptyWorkerResult
+				}
+			}
+		}
 		if strings.TrimSpace(result.Note) != "" {
 			_, _ = s.Store.Append(bookCtx, Event{
 				RunID: runID, Actor: workerID, Kind: EventMessage,

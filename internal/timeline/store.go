@@ -38,6 +38,7 @@ const (
 	EventPlannerFailed       = "planner_failed"
 	EventAssignmentConcluded = "assignment_concluded"
 	EventAssignmentReleased  = "assignment_released"
+	EventAssignmentCanceled  = "assignment_canceled"
 	EventBatchFailed         = "batch_failed"
 	EventRunStalled          = "run_stalled"
 	// EventArchiveError records a forensic archive write failure. It never

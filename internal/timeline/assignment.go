@@ -20,10 +20,11 @@ const DefaultAssignmentLease = 30 * time.Minute
 // Assignment status values. An assignment is the unit of work handed to one
 // generic worker; it is not a role and not a graph node.
 const (
-	AssignmentPending = "pending"
-	AssignmentRunning = "running"
-	AssignmentDone    = "done"
-	AssignmentFailed  = "failed"
+	AssignmentPending  = "pending"
+	AssignmentRunning  = "running"
+	AssignmentDone     = "done"
+	AssignmentFailed   = "failed"
+	AssignmentCanceled = "canceled"
 )
 
 const (
@@ -369,7 +370,10 @@ func (s *Store) CancelRun(ctx context.Context, runID string) (int, error) {
 	return len(open), nil
 }
 
-// ClaimAssignment atomically takes one pending assignment for a worker.
+// ClaimAssignment atomically takes one pending assignment for a worker. A run
+// whose goal was achieved concurrently is never handed new work: the goal check
+// lives inside the same transaction as the claim, so a planner or worker that
+// completes the goal cannot race a fresh claim into existence.
 func (s *Store) ClaimAssignment(ctx context.Context, runID, worker string) (Assignment, bool, error) {
 	runID = clean(runID)
 	worker = clean(worker)
@@ -380,6 +384,14 @@ func (s *Store) ClaimAssignment(ctx context.Context, runID, worker string) (Assi
 	found := false
 	cutoff := time.Now().Add(-DefaultAssignmentLease).UTC().Format(time.RFC3339Nano)
 	err := s.st.WithTx(func(tx *sql.Tx) error {
+		var goalStatus string
+		goalErr := tx.QueryRowContext(ctx, `SELECT status FROM timeline_goals WHERE run_id=?`, runID).Scan(&goalStatus)
+		if goalErr == nil && goalStatus == GoalAchieved {
+			return nil
+		}
+		if goalErr != nil && !errors.Is(goalErr, sql.ErrNoRows) {
+			return goalErr
+		}
 		row := tx.QueryRowContext(ctx, `SELECT id, run_id, target, objective, objective_kind, context, phase, role,
 			from_findings, to_finding, status, worker, claimed_at, created_at, updated_at FROM timeline_assignments
 			WHERE run_id=? AND (status=? OR (status=? AND claimed_at < ?))
@@ -464,6 +476,61 @@ func (s *Store) finishAssignment(ctx context.Context, assignmentID, worker, stat
 		}
 		return appendEventTx(tx, &event)
 	})
+}
+
+// CancelAssignment marks a pending or running assignment canceled after a
+// planner control decision. It is a control event, not a failure or dead end.
+func (s *Store) CancelAssignment(ctx context.Context, runID, assignmentID, reason string) error {
+	runID = clean(runID)
+	assignmentID = clean(assignmentID)
+	if runID == "" || assignmentID == "" {
+		return ErrInvalid
+	}
+	return s.st.WithTx(func(tx *sql.Tx) error {
+		var target string
+		err := tx.QueryRowContext(ctx, `SELECT target FROM timeline_assignments
+			WHERE run_id=? AND id=? AND status IN (?,?)`,
+			runID, assignmentID, AssignmentPending, AssignmentRunning).Scan(&target)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrConflict
+		}
+		if err != nil {
+			return err
+		}
+		ts := now()
+		if _, err := tx.ExecContext(ctx, `UPDATE timeline_assignments SET status=?, updated_at=? WHERE run_id=? AND id=?`,
+			AssignmentCanceled, ts, runID, assignmentID); err != nil {
+			return err
+		}
+		event := Event{
+			ID: store.NewID("event"), RunID: runID, TS: ts, Actor: "orchestrator",
+			Kind: EventAssignmentCanceled, Target: target,
+			Summary: "assignment canceled", Body: reason,
+		}
+		return appendEventTx(tx, &event)
+	})
+}
+
+// AssignmentStatus returns the current status of one assignment. The worker
+// registration path uses it to re-check a cancel that raced the claim->register
+// window.
+func (s *Store) AssignmentStatus(ctx context.Context, runID, assignmentID string) (string, error) {
+	runID = clean(runID)
+	assignmentID = clean(assignmentID)
+	if runID == "" || assignmentID == "" {
+		return "", ErrInvalid
+	}
+	var status string
+	err := s.st.DB.QueryRowContext(ctx,
+		`SELECT status FROM timeline_assignments WHERE run_id=? AND id=?`,
+		runID, assignmentID).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return status, nil
 }
 
 // Assignments lists assignments, optionally filtered by status.

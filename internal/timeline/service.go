@@ -68,6 +68,9 @@ type Service struct {
 	// plannerMu makes the "one planner at a time per service/run" invariant
 	// explicit even though Run drives both the normal and wake paths.
 	plannerMu sync.Mutex
+	// onClaimGateClosed is a test seam invoked after the terminal check closes
+	// new claims but before it drains a pending wake. Production leaves it nil.
+	onClaimGateClosed func()
 }
 
 // Wake asks a running Service to run one planner pass for runID as soon as
@@ -260,7 +263,7 @@ func (s *Service) RunOnce(ctx context.Context, runID, workerID string) (Plan, bo
 // claimable work remains, the caller cancels, or a step fails. There is no
 // turn budget: the agent keeps going as long as it is making progress toward
 // the goal.
-func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int, error) {
+func (s *Service) runLegacy(ctx context.Context, runID, workerID string) ([]Plan, int, error) {
 	if s == nil || s.Store == nil || s.Orchestrator == nil || s.Workers == nil {
 		return nil, 0, fmt.Errorf("timeline: incomplete service")
 	}
@@ -283,10 +286,10 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 		if err := ctx.Err(); err != nil {
 			return plans, ranCount, err
 		}
-		// Coalesce a wake into this round's shouldPlan decision so a hint that
-		// arrived between rounds cannot cause a normal plan plus a wake plan.
-		forcePlan := consumeWake(wakeCh) || forcePlanNext
-		forcePlanNext = false
+		// Do not consume a wake yet: when pending/running assignments exist the
+		// batch must claim them first. A batch's own wake handling covers hints
+		// that arrive while it is running.
+		forcePlan := forcePlanNext
 		if s.BatchStopped != nil && s.BatchStopped() {
 			_, _ = s.Store.Append(ctx, Event{
 				RunID: runID, Actor: "orchestrator", Kind: EventMessage,
@@ -335,16 +338,26 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 		if err != nil {
 			return plans, ranCount, err
 		}
-		if s.stallPending {
-			// A stalled report is coordination, not a stop. Wake the planner so
-			// it can decide; the checkpoint below prevents a re-plan loop when
-			// the planner answers with no material change.
-			should = true
-			s.stallPending = false
-		}
-		if forcePlan {
-			should = true
-			s.stallPending = false
+		if state.OpenAssignments > 0 {
+			// Claim first. Planning is deferred until the queue drains, except
+			// for an unplanned goal candidate: it is a decision signal that must
+			// keep its "stop new claims" semantics.
+			should = s.unplannedGoalCandidate(ctx, runID)
+		} else {
+			if !forcePlan && consumeWake(wakeCh) {
+				forcePlan = true
+			}
+			if s.stallPending {
+				// A stalled report is coordination, not a stop. Wake the planner
+				// so it can decide; the checkpoint below prevents a re-plan loop
+				// when the planner answers with no material change.
+				should = true
+				s.stallPending = false
+			}
+			if forcePlan {
+				should = true
+				s.stallPending = false
+			}
 		}
 		if should {
 			plan, err := s.runPlan(ctx, runID)
@@ -359,6 +372,7 @@ func (s *Service) Run(ctx context.Context, runID, workerID string) ([]Plan, int,
 				return plans, ranCount, err
 			}
 			appendPlan(&plans, plan)
+			forcePlanNext = false
 			// This plan has consumed the material state (including any hint), so
 			// pending wakes are duplicates and stall coordination is answered.
 			consumeWake(wakeCh)
@@ -646,9 +660,20 @@ func (s *Service) runPlan(ctx context.Context, runID string) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
+	// The persistent pool may claim (and even finish) the assignments this plan
+	// just created before the post-plan snapshot runs. Recording the live zero
+	// would make the next scheduler round look idle and stop the run before the
+	// planner or the stall path could reconsider the failed work. Keep a
+	// one-unit baseline for work this plan created so the checkpoint drains only
+	// after a round that had no new work to claim; a later no-op plan records the
+	// true zero and lets the run end.
+	openAssignments := after.OpenAssignments
+	if openAssignments == 0 && plan.CreatedAssignments > 0 {
+		openAssignments = 1
+	}
 	if err := s.Store.SaveCheckpoint(ctx, Checkpoint{
 		RunID: after.RunID, LastSeq: before.LastSeq, FindingCount: before.FindingCount,
-		OpenAssignments: after.OpenAssignments, BootstrapDone: before.BootstrapDone,
+		OpenAssignments: openAssignments, BootstrapDone: before.BootstrapDone,
 		GoalStatus: before.GoalStatus,
 	}); err != nil {
 		return Plan{}, err
@@ -679,6 +704,24 @@ func (s *Service) nextLeaseWait(ctx context.Context, runID string) time.Duration
 		}
 	}
 	return wait
+}
+
+// unplannedGoalCandidate reports whether the newest candidate is newer than
+// the planner checkpoint. It is used only to keep candidate stop-claims
+// semantics when pending work would otherwise defer planning.
+func (s *Service) unplannedGoalCandidate(ctx context.Context, runID string) bool {
+	candidate, err := s.Store.LatestGoalCandidate(ctx, runID)
+	if err != nil {
+		return false
+	}
+	checkpoint, err := s.Store.Checkpoint(ctx, runID)
+	if errors.Is(err, ErrNotFound) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	return candidate.Seq > checkpoint.LastSeq
 }
 
 // reportStall reports that consecutive scheduler rounds produced no new

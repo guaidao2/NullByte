@@ -48,7 +48,7 @@ func TestConcludeAssetFlagIsNotCaptured(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := &WorkerService{Store: tl}
-	if err := service.applyConcluded(ctx, runID, "w1", claimed, conclusion, "assignment soft budget exceeded"); err != nil {
+	if _, err := service.applyConcluded(ctx, runID, "w1", claimed, conclusion, "assignment soft budget exceeded"); err != nil {
 		t.Fatal(err)
 	}
 
