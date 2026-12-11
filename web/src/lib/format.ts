@@ -15,14 +15,29 @@ export function runActionsLocked(
   return (busy !== null && busy !== undefined) || deleting || cancelBusy;
 }
 
-/** Cancel only competes with another cancel or a delete; a running run is
- * exactly when the operator is allowed to cancel it. */
+/** Start gate for Run. `force` exists only for the continue-after-reopen path:
+ * it skips the stale state lock left by `busy === "reopen"`, never the cancel
+ * or delete locks. The synchronous action ref is checked by the caller. */
+export function runStartLocked(
+  busy: string | null | undefined,
+  deleting: boolean,
+  cancelBusy = false,
+  force = false,
+): boolean {
+  if (deleting || cancelBusy) return true;
+  if (busy === null || busy === undefined) return false;
+  return !(force && busy === "reopen");
+}
+
+/** Cancel competes with another cancel, a delete, or a reopen (continuing a
+ * reopened run is the reopen's job); a running run is exactly when the
+ * operator is allowed to cancel it. */
 export function cancelActionsLocked(
   busy: string | null | undefined,
   deleting: boolean,
   cancelBusy = false,
 ): boolean {
-  return cancelBusy || busy === "cancel" || busy === "delete" || deleting;
+  return cancelBusy || busy === "cancel" || busy === "delete" || busy === "reopen" || deleting;
 }
 
 export function canCancelRun(

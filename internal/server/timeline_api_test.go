@@ -150,6 +150,11 @@ func TestTimelineSnapshotAndReopen(t *testing.T) {
 	if _, err := tstore.AchieveGoal(context.Background(), run.ID, "test", "flag verified"); err != nil {
 		t.Fatal(err)
 	}
+	// Starting a run normally syncs the run status to achieved; reproduce the
+	// state the UI sees when the operator clicks Reopen.
+	if err := st.UpdateRunStatus(run.ID, "achieved"); err != nil {
+		t.Fatal(err)
+	}
 	status, body = request(t, ts, "POST", "/api/runs/"+run.ID+"/timeline/reopen", map[string]any{
 		"reason": "flag was a decoy",
 	})
@@ -164,5 +169,15 @@ func TestTimelineSnapshotAndReopen(t *testing.T) {
 	}
 	if reopened.Goal.Status != timeline.GoalOpen || reopened.Goal.ReopenReason != "flag was a decoy" {
 		t.Fatalf("reopened goal = %+v", reopened.Goal)
+	}
+	// Reopen must not flip the run to active on its own: no planner or worker
+	// has been started yet, so that would be a phantom active run. The run
+	// status only changes when the caller actually starts it.
+	after, err := st.GetRun(run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Status != "achieved" {
+		t.Fatalf("run status after reopen = %q, want achieved (unchanged)", after.Status)
 	}
 }

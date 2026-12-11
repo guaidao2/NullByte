@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { canCancelRun, cancelActionsLocked, eventsUpToGoalAchieved, findingDetail, findingHeadline, runActionsLocked } from "./format.ts";
+import { canCancelRun, cancelActionsLocked, eventsUpToGoalAchieved, findingDetail, findingHeadline, runActionsLocked, runStartLocked } from "./format.ts";
 
 test("unverified findings strip the backend marker once", () => {
   const finding = {
@@ -115,6 +115,11 @@ test("cancel stays available while a run or other action is executing", () => {
   assert.equal(canCancelRun("active", 0, "export"), true);
 });
 
+test("cancel is disabled while a reopen is continuing the run", () => {
+  assert.equal(canCancelRun("active", 0, "reopen"), false);
+  assert.equal(cancelActionsLocked("reopen", false), true);
+});
+
 test("an active run hides cancel while cancel/delete is already in flight", () => {
   assert.equal(canCancelRun("active", 0, "cancel"), false);
   assert.equal(canCancelRun("active", 0, "delete"), false);
@@ -130,6 +135,23 @@ test("the shared action lock covers every operation state", () => {
   assert.equal(runActionsLocked(null, true), true);
   assert.equal(runActionsLocked(null, false, true), true);
   assert.equal(runActionsLocked(null, false), false);
+});
+
+test("force only skips the stale reopen state lock", () => {
+  assert.equal(runStartLocked("reopen", false, false, true), false);
+  assert.equal(runStartLocked("reopen", false, false, false), true);
+  // A normal start is still blocked by any other in-flight action.
+  assert.equal(runStartLocked("run", false, false, true), true);
+  assert.equal(runStartLocked("rename", false, false, true), true);
+  assert.equal(runStartLocked("export", false, false, true), true);
+  assert.equal(runStartLocked(null, false, false, false), false);
+  // Cancel, delete, and other operations always win, even with force.
+  assert.equal(runStartLocked("reopen", false, true, true), true);
+  assert.equal(runStartLocked("reopen", true, false, true), true);
+  assert.equal(runStartLocked("cancel", false, false, true), true);
+  assert.equal(runStartLocked("delete", false, false, true), true);
+  assert.equal(runStartLocked(null, true, false, true), true);
+  assert.equal(runStartLocked(null, false, true, true), true);
 });
 
 test("cancel lock ignores a running action", () => {

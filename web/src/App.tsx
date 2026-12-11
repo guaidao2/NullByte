@@ -10,7 +10,7 @@ import TimelineView from "./components/TimelineView";
 import WarRoomView from "./components/WarRoomView";
 import { Btn, EmptyState, Toast } from "./components/ui";
 import { api, ApiError } from "./lib/api";
-import { canCancelRun, cancelActionsLocked, goalState, runActionsLocked } from "./lib/format";
+import { canCancelRun, cancelActionsLocked, goalState, runActionsLocked, runStartLocked } from "./lib/format";
 import type {
   AppConfig, AuthStatus, MCPStatus, RunSummary, TimelineEvent, TimelineFinding, TimelineFrontier,
   TimelineOverview, TimelineRecordDetail, TimelineSubEvent, TimelineSubtimelineMeta, TeamMessageView,
@@ -152,6 +152,11 @@ export default function App() {
   // async, so two clicks in the same tick could otherwise both pass the guard.
   const actionLockRef = useRef(false);
   const cancelLockRef = useRef(false);
+  // Monotonic cancel generation. A reopen captures it before its awaits and
+  // refuses to auto-continue if any cancel happened meanwhile: a finished
+  // cancel leaves no lock behind, so the transient cancelBusy state cannot
+  // express "the operator canceled after this reopen".
+  const cancelEpochRef = useRef(0);
   const loadSeq = useRef(0);
   const detailSeq = useRef(0);
   const [healthDown, setHealthDown] = useState(false);
@@ -162,7 +167,9 @@ export default function App() {
 
   const notify = useCallback((tone: ToastState["tone"], text: string) => setToast({ tone, text }), []);
 
-  const loadConsole = useCallback(async (id: string) => {
+  // throwOnError is used by the reopen flow: it needs to abort before closing
+  // the dialog or starting a run when the post-reopen refresh failed.
+  const loadConsole = useCallback(async (id: string, throwOnError = false) => {
     const seq = ++loadSeq.current;
     setLoading(true);
     setError("");
@@ -180,6 +187,7 @@ export default function App() {
           list = await api.runs();
         } catch {
           if (seq === loadSeq.current && activeRef.current === id) setError(message);
+          if (throwOnError) throw err;
           return;
         }
         if (seq !== loadSeq.current || activeRef.current !== id) return;
@@ -189,21 +197,24 @@ export default function App() {
           setActiveRunId(null);
           setConsoleData(null);
           setSelection(null);
+          if (throwOnError) throw err;
           return;
         }
       }
       if (seq === loadSeq.current && activeRef.current === id) setError(message);
+      if (throwOnError) throw err;
     } finally {
       if (seq === loadSeq.current) setLoading(false);
     }
   }, []);
 
-  const refreshRuns = useCallback(async () => {
+  const refreshRuns = useCallback(async (throwOnError = false) => {
     try {
       const list = await api.runs();
       setRuns(list);
       return list;
-    } catch {
+    } catch (err) {
+      if (throwOnError) throw err;
       return [] as RunSummary[];
     }
   }, []);
@@ -487,15 +498,31 @@ export default function App() {
   }, []);
 
   async function runAgent() {
-    if (!activeRunId || actionLockRef.current || actionLocked) return;
+    if (!activeRunId) return;
+    await runAgentFor(activeRunId, false);
+  }
+
+  // Starts the run identified by `id`, never whatever is selected now. `force`
+  // only skips the stale busy="reopen" state lock: the synchronous ref lock and
+  // the cancel/delete locks still apply. Returns false when nothing started.
+  async function runAgentFor(id: string, force = false) {
+    if (!id) return false;
+    if (activeRef.current !== id) {
+      if (force) notify("info", "目标已重开，请切回该 run 继续");
+      return false;
+    }
+    if (actionLockRef.current || cancelLockRef.current || runStartLocked(busy, deleting, cancelBusy, force)) {
+      if (force) notify("info", "目标已重开，但当前有其他操作在进行，未自动继续 Run");
+      return false;
+    }
     actionLockRef.current = true;
-    const id = activeRunId;
     setBusy("run");
     setBusyRunId(id);
     setActionError("");
+    if (force) notify("info", "目标已重开，正在继续 Run");
     try {
       const result = await api.timelineRun(id);
-      await loadConsole(id);
+      if (activeRef.current === id) await loadConsole(id);
       await refreshRuns();
       notify("info", result.canceled
         ? "Run 已停止"
@@ -504,8 +531,12 @@ export default function App() {
           : result.paused
             ? "批次已暂停，正在跑的 worker 未被杀死"
             : `Run 完成：执行了 ${result.ran} 个 worker 步骤`);
+      return true;
     } catch (err) {
-      setActionError(messageOf(err));
+      const message = messageOf(err);
+      if (activeRef.current === id) setActionError(message);
+      else notify("error", message);
+      return false;
     } finally {
       actionLockRef.current = false;
       setBusy(null);
@@ -516,11 +547,15 @@ export default function App() {
   async function cancelRun() {
     if (!activeRunId || cancelLockRef.current || cancelActionsLocked(busy, deleting, cancelBusy)) return;
     cancelLockRef.current = true;
+    // Any accepted cancel invalidates a reopen continuation, even if it
+    // finishes quickly and its transient cancelBusy lock is already gone.
+    cancelEpochRef.current += 1;
     const id = activeRunId;
     setActionError("");
     setCancelBusy(true);
     try {
       const result = await api.timelineCancel(id);
+      cancelEpochRef.current += 1;
       if (activeRef.current === id) await loadConsole(id);
       await refreshRuns();
       notify("info", `已停止 ${result.canceled} 个未完成 assignment`);
@@ -544,19 +579,34 @@ export default function App() {
     if (!activeRunId || actionLockRef.current || actionLocked) return;
     actionLockRef.current = true;
     const id = activeRunId;
+    const cancelEpoch = cancelEpochRef.current;
     setBusy("reopen");
     setBusyRunId(id);
     try {
       await api.timelineReopen(id, reason);
-      await loadConsole(id);
-      await refreshRuns();
+      // Refresh before closing the dialog. If either read fails the error
+      // propagates to ReopenDialog, which stays open and visible; no run is
+      // started, so an open goal can never hide behind an achieved run with no
+      // notice. Only after both reads succeed do we close and release the lock.
+      await loadConsole(id, true);
+      await refreshRuns(true);
       setReopenOpen(false);
-      notify("info", "目标已重开，纠错记录已写入时间线");
     } finally {
       actionLockRef.current = false;
       setBusy(null);
       setBusyRunId(null);
     }
+    // A cancel accepted while the reopen was in flight wins even when it has
+    // already finished and released its lock. Only the generation counter can
+    // tell us that; do not auto-continue over the operator's cancel.
+    if (cancelEpochRef.current !== cancelEpoch) {
+      notify("info", "目标已重开，但取消操作已发生，未自动继续");
+      return;
+    }
+    // Continue the exact run this reopen belonged to. runAgentFor re-checks
+    // activeRef, so switching runs during the refresh never starts the newly
+    // selected run; force only ignores this render's stale busy="reopen".
+    await runAgentFor(id, true);
   }
 
   async function renameRun(title: string) {

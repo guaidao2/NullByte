@@ -557,6 +557,10 @@ func (s *Server) handleTimelineReopen(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	_ = s.store.UpdateRunStatus(r.PathValue("id"), "active")
+	// Reopening a goal only reopens the goal. The run stays in its current
+	// status: marking it active here without starting Service.Run created a
+	// phantom active run with no planner and no worker. The caller decides
+	// whether to start the run; handleTimelineRun flips the run to active when
+	// it actually starts.
 	writeJSON(w, http.StatusOK, map[string]any{"goal": goal})
 }
