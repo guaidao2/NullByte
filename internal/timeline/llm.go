@@ -538,6 +538,12 @@ func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (result Worker
 	var inject func() []llm.Message
 	if input.Team != nil {
 		team = newTeamClient(input.Team)
+		if team != nil && w.TimelineStore != nil {
+			teamRunID := run.ID
+			team.listRoster = func(ctx context.Context) (string, error) {
+				return teamRosterText(ctx, w.TimelineStore, teamRunID)
+			}
+		}
 	}
 	if team != nil {
 		runnerExecutor = &teamExecutor{base: executor, client: team}
@@ -568,7 +574,7 @@ func (w *AgentWorker) Run(ctx context.Context, input WorkerInput) (result Worker
 	if team != nil {
 		system += "\n\nTEAM MODE: you are one member of a live team. Use team_post for short mid-assignment signals " +
 			"(credential, bridge, dead_end, attack_vector with exploitableOnPeer, service_hit, ask). Attach the raw " +
-			"observation in `raw`; attach existing evidence ids in `evidence`. Broadcasts from teammates may arrive " +
+			"observation in `raw`; attach existing evidence ids in `evidence`. Before a private post, call team_list to see live teammates and worker ids. Broadcasts from teammates may arrive " +
 			"in your next turn — treat them as leads, never as evidence. A message never replaces task_result."
 	}
 	if extra := strings.TrimSpace(w.Context); extra != "" {

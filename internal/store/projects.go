@@ -4,6 +4,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -665,7 +667,7 @@ func slug(value string) string {
 // deleteTimelineRows removes timeline records for the runs matched by where.
 // where is always a code constant (never user input); the table list is fixed.
 // Missing tables are skipped because timeline.New creates them lazily.
-func deleteTimelineRows(tx *sql.Tx, where string, args ...any) error {
+func deleteTimelineRows(tx *sql.Tx, where, runWhere string, args ...any) error {
 	for _, table := range []string{
 		"timeline_events", "timeline_findings", "timeline_assignments",
 		"timeline_goals", "timeline_checkpoints", "timeline_briefs",
@@ -674,6 +676,7 @@ func deleteTimelineRows(tx *sql.Tx, where string, args ...any) error {
 		// private raw observations (credentials, internal addresses) behind.
 		"timeline_messages", "timeline_private_evidence", "timeline_sub_events",
 		"timeline_team_trust", "timeline_team_deliveries",
+		"timeline_team_private_delivered", "timeline_team_private_claims",
 	} {
 		var name string
 		err := tx.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name)
@@ -686,6 +689,35 @@ func deleteTimelineRows(tx *sql.Tx, where string, args ...any) error {
 		if _, err := tx.Exec(`DELETE FROM `+table+` WHERE `+where, args...); err != nil {
 			return fmt.Errorf("delete %s timeline: %w", table, err)
 		}
+	}
+	return cleanupTeamRunDirs(tx, runWhere, args...)
+}
+
+// cleanupTeamRunDirs removes the persistent team side-channel directory
+// (including acks-*.jsonl) for the deleted runs. The directory name uses the
+// same sanitization as timeline.safeTeamPathComponent.
+func cleanupTeamRunDirs(tx *sql.Tx, where string, args ...any) error {
+	rows, err := tx.Query(`SELECT id FROM runs WHERE `+where, args...)
+	if err != nil {
+		return fmt.Errorf("list runs for team scratch cleanup: %w", err)
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, id := range ids {
+		dir := filepath.Join(os.TempDir(), "nullbyte-team", SafeTeamPathComponent(id))
+		_ = os.RemoveAll(dir)
 	}
 	return nil
 }
@@ -734,7 +766,7 @@ func (s *Store) DeleteProject(id string) error {
 
 	// Timeline tables are created lazily by timeline.New, so a database that
 	// never opened a timeline (tests, older installs) may not have them yet.
-	if err := deleteTimelineRows(tx, `run_id IN (SELECT id FROM runs WHERE project_id=?)`, id); err != nil {
+	if err := deleteTimelineRows(tx, `run_id IN (SELECT id FROM runs WHERE project_id=?)`, `project_id=?`, id); err != nil {
 		return err
 	}
 	// The genesis anchors live in timeline_meta and are keyed by run ID, not

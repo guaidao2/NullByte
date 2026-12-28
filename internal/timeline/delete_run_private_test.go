@@ -2,6 +2,9 @@ package timeline
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/guaidao2/nullbyte/internal/store"
@@ -52,19 +55,37 @@ func TestDeleteRunRemovesPrivateEvidenceAndTeamTables(t *testing.T) {
 	if err := tl.RecordDelivery(ctx, run.ID, "asg-1", message.ID); err != nil {
 		t.Fatal(err)
 	}
+	seq, err := tl.MaxMessageSeq(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tl.MarkPrivateDelivered(ctx, run.ID, message.Recipient, seq); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := tl.Append(ctx, Event{RunID: run.ID, Actor: "worker-a", Kind: EventEvidence, Summary: "public", Body: "public body"}); err != nil {
 		t.Fatal(err)
 	}
 
+	teamDir := filepath.Join(os.TempDir(), "nullbyte-team", safeTeamPathComponent(run.ID))
+	if err := os.MkdirAll(teamDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(teamDir, "acks-api-worker-1.jsonl"), []byte("ack"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.DeleteRun(run.ID); err != nil {
 		t.Fatalf("DeleteRun: %v", err)
+	}
+	if _, err := os.Stat(teamDir); !os.IsNotExist(err) {
+		t.Fatalf("persistent team ack directory survived DeleteRun: %v", err)
 	}
 
 	tables := []string{
 		"timeline_events", "timeline_findings", "timeline_assignments",
 		"timeline_goals", "timeline_checkpoints", "timeline_briefs",
 		"timeline_messages", "timeline_private_evidence", "timeline_sub_events",
-		"timeline_team_trust", "timeline_team_deliveries",
+		"timeline_team_trust", "timeline_team_deliveries", "timeline_team_private_delivered",
+		"timeline_team_private_claims",
 	}
 	for _, table := range tables {
 		var count int
@@ -97,13 +118,61 @@ func TestDeleteRunRemovesPrivateEvidenceAndTeamTables(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if err := tl.MarkPrivateDelivered(ctx, run2.ID, "worker-b", 1); err != nil {
+		t.Fatal(err)
+	}
+	teamDir2 := filepath.Join(os.TempDir(), "nullbyte-team", safeTeamPathComponent(run2.ID))
+	if err := os.MkdirAll(teamDir2, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(teamDir2, "acks-api-worker-1.jsonl"), []byte("ack"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.DeleteProject(project.ID); err != nil {
 		t.Fatalf("DeleteProject: %v", err)
+	}
+	if _, err := os.Stat(teamDir2); !os.IsNotExist(err) {
+		t.Fatalf("persistent team ack directory survived DeleteProject: %v", err)
 	}
 	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM timeline_private_evidence WHERE run_id=?`, run2.ID).Scan(&leaked); err != nil {
 		t.Fatal(err)
 	}
 	if leaked != 0 {
 		t.Fatalf("private raw survived DeleteProject: %d row(s)", leaked)
+	}
+	if err := st.DB.QueryRow(`SELECT COUNT(*) FROM timeline_team_private_delivered WHERE run_id=?`, run2.ID).Scan(&leaked); err != nil {
+		t.Fatal(err)
+	}
+	if leaked != 0 {
+		t.Fatalf("private delivery ledger survived DeleteProject: %d row(s)", leaked)
+	}
+}
+
+func TestDeleteRunCleansTeamDirsForSpecialRunIDs(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	longID := strings.Repeat("x", 90)
+	for _, id := range []string{".hidden", "a.", "...", longID} {
+		run, _, err := st.CreateRun(store.Run{ID: id, Mode: "ctf", Target: "t", Objective: "o"})
+		if err != nil {
+			t.Fatalf("create run %q: %v", id, err)
+		}
+		component := safeTeamPathComponent(run.ID)
+		dir := filepath.Join(os.TempDir(), "nullbyte-team", component)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "acks-api-worker-1.jsonl"), []byte("ack"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.DeleteRun(run.ID); err != nil {
+			t.Fatalf("delete run %q: %v", id, err)
+		}
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Fatalf("team dir for run %q (%q) survived DeleteRun: %v", id, component, err)
+		}
 	}
 }

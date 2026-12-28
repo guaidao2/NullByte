@@ -13,6 +13,7 @@ import (
 
 	"github.com/guaidao2/nullbyte/internal/agent"
 	"github.com/guaidao2/nullbyte/internal/llm"
+	"github.com/guaidao2/nullbyte/internal/store"
 )
 
 // TeamChannel is the side-channel contract between the dispatcher and one
@@ -29,6 +30,10 @@ type TeamChannel struct {
 	AssignmentID string `json:"assignmentId"`
 	InboxPath    string `json:"inboxPath"`
 	PublishPath  string `json:"publishPath"`
+	// AckPath is the worker's private-mail acknowledgement stream. The worker
+	// appends {id,seq,recipient} only after the private entry is rendered into
+	// its model-visible inbox message.
+	AckPath string `json:"ackPath,omitempty"`
 	// ProgressPath is touched by the worker on every tool call. The parent uses
 	// it only to decide when to report a stall; it never terminates the worker.
 	ProgressPath string `json:"progressPath,omitempty"`
@@ -39,6 +44,7 @@ const (
 	teamInboxFileName    = "team-inbox.jsonl"
 	teamPublishFileName  = "team-publish.jsonl"
 	teamProgressFileName = "team-progress.txt"
+	teamAckFileName      = "team-ack.jsonl"
 )
 
 // teamSession is the parent half of the side channel. One session exists per
@@ -56,10 +62,13 @@ type teamSession struct {
 
 	publishOffset int64
 	inboxOffset   int64
+	ackOffset     int64
 	cursor        int64
 
-	pendingPrivate   []Message
 	pendingBroadcast []Message
+	inboxedPrivate   map[string]bool
+	heldPrivateLocks map[string]*sync.Mutex
+	claimOwner       string
 	deliveredDomains map[string]map[string]bool
 
 	progressOffset int64
@@ -93,11 +102,20 @@ func startTeamSession(parent context.Context, st *Store, cfg TeamConfig, runID, 
 		_ = os.RemoveAll(dir)
 		return nil, fmt.Errorf("timeline: team scratch dir: %w", err)
 	}
+	ackPath := filepath.Join(runDir, "acks-"+safeTeamPathComponent(workerID)+".jsonl")
+	ackFile, ackErr := os.OpenFile(ackPath, os.O_CREATE|os.O_WRONLY, 0o600)
+	if ackErr != nil {
+		_ = os.RemoveAll(dir)
+		return nil, fmt.Errorf("timeline: team ack file: %w", ackErr)
+	}
+	_ = ackFile.Close()
+	_ = os.Chmod(ackPath, 0o600)
 	channel := &TeamChannel{
 		RunID: runID, WorkerID: workerID, AssignmentID: assignmentID,
 		InboxPath:    filepath.Join(dir, teamInboxFileName),
 		PublishPath:  filepath.Join(dir, teamPublishFileName),
 		ProgressPath: filepath.Join(dir, teamProgressFileName),
+		AckPath:      ackPath,
 		MaxPostRunes: cfg.MaxPostRunes,
 	}
 	for _, path := range []string{channel.InboxPath, channel.PublishPath, channel.ProgressPath} {
@@ -122,6 +140,8 @@ func startTeamSession(parent context.Context, st *Store, cfg TeamConfig, runID, 
 		ctx: ctx, cancel: cancel, done: make(chan struct{}),
 		cursor:           cursor,
 		deliveredDomains: map[string]map[string]bool{},
+		inboxedPrivate:   map[string]bool{},
+		heldPrivateLocks: map[string]*sync.Mutex{},
 		lastProgress:     time.Now(),
 	}
 	go session.loop()
@@ -193,8 +213,16 @@ func (s *teamSession) Close(success bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	s.flushPublish(ctx)
+	ackErr := s.flushAcks(ctx)
+	if ackErr != nil {
+		s.note("private ack deferred at close: " + ackErr.Error())
+	}
+	_ = s.store.ReleasePrivateClaims(ctx, s.channel.RunID, s.claimOwner)
 	s.applyTrustFeedback(ctx, success)
-	_ = os.RemoveAll(s.dir)
+	s.releasePrivateLocks()
+	if ackErr == nil {
+		_ = os.RemoveAll(s.dir)
+	}
 }
 
 // flushPublish reads complete new lines from the worker's publish file and
@@ -319,6 +347,13 @@ func (s *teamSession) handlePost(ctx context.Context, line []byte) {
 // the broadcast budget by attention score. Messages that do not win a slot stay
 // pending and are reconsidered next window, never dropped.
 func (s *teamSession) deliver(ctx context.Context) {
+	if s.claimOwner == "" {
+		s.claimOwner = fmt.Sprintf("%s-%d", s.channel.WorkerID, time.Now().UnixNano())
+	}
+	_ = s.store.RenewPrivateClaims(ctx, s.channel.RunID, s.claimOwner)
+	if err := s.flushAcks(ctx); err != nil {
+		s.note("private ack deferred: " + err.Error())
+	}
 	messages, err := s.store.Messages(ctx, s.channel.RunID, MessageFilter{AfterSeq: s.cursor})
 	if err != nil {
 		return
@@ -334,12 +369,7 @@ func (s *teamSession) deliver(ctx context.Context) {
 			// Do not show a worker the stall report about itself.
 			continue
 		}
-		switch message.Visibility {
-		case VisibilityPrivate:
-			if message.Recipient == s.channel.WorkerID || message.Recipient == s.channel.AssignmentID {
-				s.pendingPrivate = append(s.pendingPrivate, message)
-			}
-		case VisibilityBroadcast:
+		if message.Visibility == VisibilityBroadcast {
 			s.pendingBroadcast = append(s.pendingBroadcast, message)
 		}
 	}
@@ -348,13 +378,45 @@ func (s *teamSession) deliver(ctx context.Context) {
 		trust = TrustTable{}
 	}
 	// Private mail is never subject to the broadcast budget; it is addressed.
-	privates := s.pendingPrivate
-	s.pendingPrivate = nil
-	if len(privates) > teamDeliveryMaxPerInboxWindow {
-		privates = privates[:teamDeliveryMaxPerInboxWindow]
-	}
-	for _, message := range privates {
-		s.pushInbox(ctx, message, trust)
+	// It has its own durable delivered ledger, queried independently of the
+	// broadcast cursor so offline recipients get it in their next session.
+	privates, err := s.store.UndeliveredPrivateMessages(ctx, s.channel.RunID,
+		[]string{s.channel.WorkerID, s.channel.AssignmentID}, s.channel.WorkerID,
+		teamDeliveryMaxPerInboxWindow)
+	if err == nil {
+		if s.inboxedPrivate == nil {
+			s.inboxedPrivate = map[string]bool{}
+		}
+		if s.heldPrivateLocks == nil {
+			s.heldPrivateLocks = map[string]*sync.Mutex{}
+		}
+		for _, message := range privates {
+			if s.inboxedPrivate[message.ID] {
+				continue
+			}
+			if len(s.inboxedPrivate) >= teamDeliveryMaxPerInboxWindow {
+				break
+			}
+			lockKey := clean(s.channel.RunID) + "/" + clean(message.Recipient)
+			if s.heldPrivateLocks[lockKey] == nil {
+				lock := privateMailLock(s.channel.RunID, message.Recipient)
+				if !lock.TryLock() {
+					// Another live session for this recipient owns delivery.
+					continue
+				}
+				s.heldPrivateLocks[lockKey] = lock
+			}
+			claimed, claimErr := s.store.ClaimPrivateMessage(ctx, s.channel.RunID, message.Recipient, message.Seq, s.claimOwner, privateMailClaimTTL)
+			if claimErr != nil || !claimed {
+				continue
+			}
+			if s.pushInbox(ctx, message, trust) {
+				s.inboxedPrivate[message.ID] = true
+			} else {
+				_ = s.store.ReleasePrivateClaim(ctx, s.channel.RunID, message.Recipient, message.Seq, s.claimOwner)
+				break
+			}
+		}
 	}
 	// Human hints bypass the broadcast budget: they are operator guidance and
 	// must reach every active session in the next inbox window. Regular
@@ -377,15 +439,18 @@ func (s *teamSession) deliver(ctx context.Context) {
 	}
 }
 
-func (s *teamSession) pushInbox(ctx context.Context, message Message, trust TrustTable) {
+func (s *teamSession) pushInbox(ctx context.Context, message Message, trust TrustTable) bool {
 	entry := InboxEntry{
-		ID: message.ID, TS: message.TS, From: message.Actor, Kind: message.Kind,
+		ID: message.ID, Seq: message.Seq, TS: message.TS, From: message.Actor, Kind: message.Kind,
 		Text: message.Text, Evidence: message.EvidenceIDs,
 		Trust:             trust.TrustWeight(message.Actor, message.Domain),
 		IntelKind:         message.IntelKind,
 		ExploitableOnPeer: message.ExploitableOnPeer,
 		Unverified:        message.Unverified,
 		EvidenceBacked:    message.EvidenceBacked,
+	}
+	if message.Visibility == VisibilityPrivate {
+		entry.Recipient = message.Recipient
 	}
 	if len(message.EvidenceIDs) > 0 {
 		// Prefer the private raw across ALL cited ids: handlePost appends public
@@ -442,15 +507,20 @@ func (s *teamSession) pushInbox(ctx context.Context, message Message, trust Trus
 		}
 	}
 	if err := s.appendInbox(entry); err != nil {
-		return
+		return false
 	}
-	_ = s.store.RecordDelivery(ctx, s.channel.RunID, s.channel.AssignmentID, message.ID)
+	if message.Visibility != VisibilityPrivate {
+		// Legacy delivery receipts are only backfilled for old private mail;
+		// private delivery is recorded by the ack ledger instead.
+		_ = s.store.RecordDelivery(ctx, s.channel.RunID, s.channel.AssignmentID, message.ID)
+	}
 	if message.Visibility == VisibilityBroadcast {
 		if s.deliveredDomains[message.Actor] == nil {
 			s.deliveredDomains[message.Actor] = map[string]bool{}
 		}
 		s.deliveredDomains[message.Actor][message.Domain] = true
 	}
+	return true
 }
 
 func (s *teamSession) note(text string) {
@@ -484,23 +554,7 @@ func (s *teamSession) applyTrustFeedback(ctx context.Context, success bool) {
 // safeTeamPathComponent turns a run id into one safe directory name: only
 // letters, digits, dash and underscore, with no traversal and no empty result.
 func safeTeamPathComponent(value string) string {
-	var b strings.Builder
-	for _, r := range strings.TrimSpace(value) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
-			b.WriteRune(r)
-		default:
-			b.WriteRune('_')
-		}
-	}
-	out := strings.Trim(b.String(), "._")
-	if out == "" {
-		return "run"
-	}
-	if len(out) > 64 {
-		out = out[:64]
-	}
-	return out
+	return store.SafeTeamPathComponent(value)
 }
 
 func appendJSONLine(path string, line []byte) error {
@@ -522,6 +576,9 @@ type teamClient struct {
 	channel *TeamChannel
 	mu      sync.Mutex
 	offset  int64
+	// listRoster is wired by AgentWorker when a live timeline store is
+	// available. It returns only active assignment/worker/objective summaries.
+	listRoster func(context.Context) (string, error)
 }
 
 func newTeamClient(channel *TeamChannel) *teamClient {
@@ -581,7 +638,7 @@ func (c *teamClient) drainInbox() []llm.Message {
 	}
 	chunk = chunk[:lastNewline+1]
 	c.offset += int64(len(chunk))
-	var hints, others []InboxEntry
+	var hints, privates, others []InboxEntry
 	for _, raw := range bytes.Split(chunk, []byte{'\n'}) {
 		line := bytes.TrimSpace(raw)
 		if len(line) == 0 {
@@ -591,13 +648,16 @@ func (c *teamClient) drainInbox() []llm.Message {
 		if err := json.Unmarshal(line, &entry); err != nil {
 			continue
 		}
-		if entry.Kind == TeamPostHint {
+		switch {
+		case entry.Kind == TeamPostHint:
 			hints = append(hints, entry)
-		} else {
+		case entry.Recipient != "":
+			privates = append(privates, entry)
+		default:
 			others = append(others, entry)
 		}
 	}
-	if len(hints) == 0 && len(others) == 0 {
+	if len(hints) == 0 && len(privates) == 0 && len(others) == 0 {
 		return nil
 	}
 	var b strings.Builder
@@ -634,6 +694,19 @@ func (c *teamClient) drainInbox() []llm.Message {
 	for _, entry := range hints {
 		render(entry)
 	}
+	// Private mail is delivered at most 50 per window; render its own window
+	// independently so the ordinary 20-entry display cap can never mark mail
+	// delivered that the worker never saw.
+	var acked []privateAck
+	for i, entry := range privates {
+		if i >= teamDeliveryMaxPerInboxWindow {
+			break
+		}
+		render(entry)
+		if entry.ID != "" && entry.Seq > 0 && entry.Recipient != "" {
+			acked = append(acked, privateAck{ID: entry.ID, Seq: entry.Seq, Recipient: entry.Recipient})
+		}
+	}
 	shown := 0
 	for _, entry := range others {
 		if shown >= 20 {
@@ -643,7 +716,25 @@ func (c *teamClient) drainInbox() []llm.Message {
 		render(entry)
 	}
 	b.WriteString("Use these as leads only, not as evidence. A claim becomes a finding only when you restate it with raw evidence in task_result.\n")
+	c.ackPrivate(acked)
 	return []llm.Message{{Role: "user", Content: b.String()}}
+}
+
+// ackPrivate records private entries only after they were rendered into the
+// message the model will see. The parent marks them delivered from this stream.
+func (c *teamClient) ackPrivate(acks []privateAck) {
+	if c == nil || c.channel == nil || strings.TrimSpace(c.channel.AckPath) == "" {
+		return
+	}
+	for _, ack := range acks {
+		line, err := json.Marshal(ack)
+		if err != nil {
+			continue
+		}
+		if err := appendJSONLine(c.channel.AckPath, line); err != nil {
+			return
+		}
+	}
 }
 
 // teamExecutor adds the team_post tool to a worker's registry. It sits beside
@@ -655,7 +746,7 @@ type teamExecutor struct {
 
 func (e *teamExecutor) Specs() []llm.ToolSpec {
 	specs := append([]llm.ToolSpec{}, e.base.Specs()...)
-	specs = append(specs, teamPostSpec())
+	specs = append(specs, teamPostSpec(), teamListSpec())
 	return specs
 }
 
@@ -668,12 +759,18 @@ func (e *teamExecutor) Execute(ctx context.Context, call llm.ToolCall) (string, 
 		}
 		return e.client.post(ctx, post)
 	}
+	if call.Name == "team_list" {
+		if e.client.listRoster == nil {
+			return "", fmt.Errorf("team_list: roster is not available")
+		}
+		return e.client.listRoster(ctx)
+	}
 	return e.base.Execute(ctx, call)
 }
 
 func (e *teamExecutor) ExecuteWithImages(ctx context.Context, call llm.ToolCall) (string, []llm.Image, error) {
 	e.client.touchProgress()
-	if call.Name == "team_post" {
+	if call.Name == "team_post" || call.Name == "team_list" {
 		out, err := e.Execute(ctx, call)
 		return out, nil, err
 	}
@@ -724,6 +821,43 @@ func teamPostSpec() llm.ToolSpec {
 		Name: "team_post",
 		Description: "Share one short mid-assignment signal with the team. Use it as soon as you find a credential, " +
 			"a cross-branch bridge, or that a path is dead; do not wait for task_result. Does not turn a claim into a finding.",
+		Parameters: raw,
+	}
+}
+
+// teamRosterText renders only active assignment/worker/objective summaries for
+// team_list. It never reads private evidence or message content.
+func teamRosterText(ctx context.Context, st *Store, runID string) (string, error) {
+	active, err := st.Assignments(ctx, runID, AssignmentRunning)
+	if err != nil {
+		return "", err
+	}
+	type rosterItem struct {
+		AssignmentID string `json:"assignmentId"`
+		Worker       string `json:"worker,omitempty"`
+		Objective    string `json:"objective"`
+		Target       string `json:"target,omitempty"`
+	}
+	items := make([]rosterItem, 0, len(active))
+	for _, assignment := range active {
+		items = append(items, rosterItem{
+			AssignmentID: assignment.ID, Worker: assignment.Worker,
+			Objective: assignment.Objective, Target: assignment.Target,
+		})
+	}
+	raw, err := json.Marshal(map[string]any{"active": items})
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func teamListSpec() llm.ToolSpec {
+	raw, _ := json.Marshal(map[string]any{"type": "object", "properties": map[string]any{}})
+	return llm.ToolSpec{
+		Name: "team_list",
+		Description: "List the currently active assignments and worker ids in this run, with objective/target summaries. " +
+			"Read-only; use it before sending a private team_post to pick a live recipient. It never returns private message content.",
 		Parameters: raw,
 	}
 }

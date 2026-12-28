@@ -48,7 +48,7 @@ func (s *Store) DeleteRun(id string) error {
 			return fmt.Errorf("delete run timeline: %w", err)
 		}
 	}
-	if err := deleteTimelineRows(tx, `run_id=?`, id); err != nil {
+	if err := deleteTimelineRows(tx, `run_id=?`, `id=?`, id); err != nil {
 		return err
 	}
 	// The run's genesis anchor is keyed by run ID in timeline_meta; a deleted

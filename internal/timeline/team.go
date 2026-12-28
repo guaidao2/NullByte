@@ -195,6 +195,7 @@ type TeamPost struct {
 // InboxEntry is one line of a worker's parent-maintained inbox file.
 type InboxEntry struct {
 	ID                string   `json:"id,omitempty"`
+	Seq               int64    `json:"seq,omitempty"`
 	TS                string   `json:"ts,omitempty"`
 	From              string   `json:"from,omitempty"`
 	Kind              string   `json:"kind"`

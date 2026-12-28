@@ -289,7 +289,37 @@ func newStore(st *store.Store, skipHashMigration bool) (*Store, error) {
 	if err := s.ensureSchema(); err != nil {
 		return nil, err
 	}
+	if err := backfillPrivateDeliveries(context.Background(), st); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+// backfillPrivateDeliveries migrates legacy per-assignment delivery receipts
+// into the durable private ledger exactly once. New private mail no longer
+// writes legacy receipts, so rerunning this on every open would incorrectly
+// mark unacked inbox mail as delivered.
+func backfillPrivateDeliveries(ctx context.Context, st *store.Store) error {
+	const marker = "migration:team_private_backfill_v1"
+	return st.WithTx(func(tx *sql.Tx) error {
+		var exists string
+		err := tx.QueryRowContext(ctx, `SELECT value FROM timeline_meta WHERE key=?`, marker).Scan(&exists)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO timeline_team_private_delivered (run_id, recipient, message_seq, delivered_at)
+			SELECT m.run_id, m.recipient, m.seq, d.delivered_at
+			FROM timeline_team_deliveries d
+			JOIN timeline_messages m ON m.run_id=d.run_id AND m.id=d.message_id
+			WHERE m.visibility='private' AND m.recipient<>''`); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO timeline_meta (key, value) VALUES (?, '1')`, marker)
+		return err
+	})
 }
 
 const schema = `
@@ -481,6 +511,29 @@ CREATE TABLE IF NOT EXISTS timeline_team_deliveries (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS timeline_team_deliveries_unique
 ON timeline_team_deliveries(run_id, assignment_id, message_id);
+
+-- Durable private-mail delivery ledger. Private messages are keyed by the
+-- actual recipient token (worker slot or assignment id), so a later session of
+-- the same worker can receive mail that arrived while it was offline, exactly
+-- once. This table is outside the event hash chain.
+CREATE TABLE IF NOT EXISTS timeline_team_private_delivered (
+	run_id TEXT NOT NULL,
+	recipient TEXT NOT NULL,
+	message_seq INTEGER NOT NULL,
+	delivered_at TEXT NOT NULL,
+	PRIMARY KEY (run_id, recipient, message_seq)
+);
+-- In-flight delivery claims keyed by recipient+message. A crashed parent leaves
+-- a claim that becomes reclaimable after a TTL; acked messages are marked in
+-- the delivered table and their claim is removed.
+CREATE TABLE IF NOT EXISTS timeline_team_private_claims (
+	run_id TEXT NOT NULL,
+	recipient TEXT NOT NULL,
+	message_seq INTEGER NOT NULL,
+	owner TEXT NOT NULL,
+	claimed_at TEXT NOT NULL,
+	PRIMARY KEY (run_id, recipient, message_seq)
+);
 
 -- One-time migration markers. A marker is written only after the corresponding
 -- upgrade committed, so startup never rescans the events table and a worker
